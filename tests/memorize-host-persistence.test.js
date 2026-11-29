@@ -244,17 +244,29 @@ for (const boundary of ['checkpoint', 'commit']) {
 }
 
 for (const mode of ['no-update', 'record', 'receipt-failure', 'transport-failure', 'internal-session-retry',
-  'response-save-failure', 'response-saved-interruption',
+  'response-save-failure', 'response-saved-interruption', 'response-shape-replay',
+  'response-shape-citations', 'response-shape-citations-partial',
   'truncated-structured-repartition', 'truncated-settlement-interruption']) {
 test(mode === 'record' ? 'both adapters replay local write failures and Session retries transport after reload'
   : mode === 'internal-session-retry' ? 'internal Session retry settles every attempt before the next registration'
     : mode === 'truncated-structured-repartition' ? 'Session repartitions after truncated structured recovery and resumes the remaining child'
     : mode === 'truncated-settlement-interruption' ? 'Session restores the split decision after interruption before publishing children'
+    : mode === 'response-shape-replay' ? 'Session saves both derived records from a retained reply with stable IDs and no retransmission'
+    : mode === 'response-shape-citations' ? 'Session independently repairs citations for both parts and saves them under the original parser identity'
+    : mode === 'response-shape-citations-partial' ? 'Session does not transfer one split part’s repaired citation to its sibling'
     : `real Long-Term adapter: ${mode}`, async () => {
   const rejectReceipt = mode === 'receipt-failure';
   const rejectTransport = mode === 'transport-failure';
   const internalRetry = mode === 'internal-session-retry';
   const responseBoundary = mode.startsWith('response-');
+  const shapeReplay = mode === 'response-shape-replay';
+  const shapeCitations = mode.startsWith('response-shape-citations');
+  const partialShapeCitations = mode === 'response-shape-citations-partial';
+  const splitShape = shapeReplay || shapeCitations;
+  const sentences = [
+    'A left the spare key on the kitchen table beside a ceramic bowl painted with small white flowers so a visiting neighbor could get into the house during the afternoon.',
+    'B moved the bicycle into the garden shed behind the garage after replacing the broken chain and checking that both front and rear tires held enough air.',
+  ];
   const interruptedBeforeSplit = mode === 'truncated-settlement-interruption';
   const repartition = mode === 'truncated-structured-repartition' || interruptedBeforeSplit;
   let interruptSplit = interruptedBeforeSplit;
@@ -375,7 +387,8 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
       },
     });
     const messages = Array.from({ length: 20 }, (_, i) => ({
-      name: i % 2 ? 'A' : 'B', mes: i === 1 ? 'I keep a blue bicycle.'
+      name: i % 2 ? 'A' : 'B', mes: splitShape && (i === 3 || i === 4) ? sentences[i - 3]
+        : i === 1 ? 'I keep a blue bicycle.'
         : i === 3 ? 'I left the spare key on the kitchen table.' : `Fixture message ${i}`, __sme_original_index: i,
     }));
     context.chat = messages;
@@ -574,17 +587,84 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
           return;
         }
         if (responseBoundary) {
-          globalThis.smeTestSessionProvider = async () => {
+          const sessionDiagnostics = {};
+          let citationIds = [];
+          globalThis.smeTestSessionProvider = async (prompt, { task }) => {
             sessionCalls++;
+            if (shapeCitations && task === 'session-citation-repair') {
+              citationIds = [...new Set([...prompt.matchAll(/candidate_id=([\w-]+)/g)]
+                .map((match) => match[1]).filter((id) => id.includes('-part-')))];
+              assert.equal(citationIds.length, 2);
+              return citationIds.slice(0, partialShapeCitations ? 1 : 2).map((id, index) =>
+                `[detail:2:session:sources=${index + 3}:candidate_id=${id}] ${sentences[index]}`).join('\n');
+            }
+            if (splitShape) return `[detail:2:session${shapeReplay ? ':sources=3,4' : ''}] ${sentences.join(' ')}`;
             return '[detail:2:session:sources=3] A left the spare key on the kitchen table.';
           };
+          const runSession = (page) => runSessionActionController({
+            read_ledger: () => metadata.ledger, source_range: range,
+            extract: (selected) => executeSessionTier(messages, null, {
+              sessionDiagnostics, executionContext: makeExecutionContext(page, selected.action),
+            }, extractSessionMemories),
+            aggregate: () => assert.fail('single leaf does not aggregate'),
+          });
+          const assertSplitRecords = (attemptId) => {
+            const records = saved.sessionMemories;
+            const entry = exportProviderCompletionJournal(saved).entries.find((item) => item.attempt_id === attemptId);
+            const parserIds = entry.parser_accepted_candidate_ids;
+            assert.equal(parserIds.length, 1);
+            assert.equal(entry.ledger_transition.status, 'applied_verified');
+            assert.equal(new Set(records.map((record) => record.id)).size, 2);
+            assert.deepEqual(records.map((record) => record.content), sentences);
+            assert.deepEqual(records.map((record) => record.source_message_indices), shapeCitations ? [[3], [4]] : [[3, 4], [3, 4]]);
+            assert.deepEqual(Object.values(entry.durable_record_candidate_mappings), [parserIds[0], parserIds[0]]);
+            assert.deepEqual(new Set(entry.persistence.durable_record_ids), new Set(records.map((record) => record.id)));
+            const accounting = sessionDiagnostics.session_citation_pipeline;
+            assert.equal(accounting.terminal_dispositions_reconciled, true);
+            assert.equal(accounting.final_valid, 2);
+            assert.equal(accounting.candidate_terminal_records.length, 2);
+            assert.ok(accounting.candidate_terminal_records.every((item) => item.parser_candidate_id === parserIds[0]));
+          };
+          if (shapeCitations) {
+            const result = await runSession('shape-direct');
+            assert.equal(result.status, 'complete');
+            assert.equal(sessionCalls, 2, 'one extraction and one citation repair');
+            const attemptId = Object.values(saved.ledger.obligations).find((item) => item.tier === 'session')
+              .provider_attempt_lineage[0];
+            if (partialShapeCitations) {
+              assert.equal(result.history[0].result.value.added, 1);
+              assert.deepEqual(saved.sessionMemories.map((record) => record.content), [sentences[0]]);
+              assert.deepEqual(saved.sessionMemories[0].source_message_indices, [3]);
+              const accounting = sessionDiagnostics.session_citation_pipeline;
+              assert.equal(accounting.terminal_dispositions_reconciled, true);
+              assert.equal(accounting.final_missing_provenance, 1);
+              const entry = exportProviderCompletionJournal(saved).entries.find((item) => item.attempt_id === attemptId);
+              assert.deepEqual(Object.values(entry.durable_record_candidate_mappings), entry.parser_accepted_candidate_ids);
+            } else {
+              assert.equal(result.history[0].result.value.added, 2);
+              assertSplitRecords(attemptId);
+            }
+            metadata.catch_up_checkpoint.run_manifest.obligation_ledger = metadata.ledger;
+            stageMemorizeSourceCheckpoint(metadata.catch_up_checkpoint, coverageOptions);
+            await saveChatMetadata(context);
+            await commitCatchUpTransaction(transaction);
+            assert.equal(saved.catch_up_checkpoint.next_source_offset, 20);
+            assert.equal(calls, 1);
+            return;
+          }
+          let proposedShapeIds = null;
           await assert.rejects(extractSessionMemories(messages, null, {
             executionContext: makeExecutionContext('interrupted-response'),
+            ...(shapeReplay ? { persistSessionMemories: (records) => {
+              proposedShapeIds = records.map((record) => record.id);
+              throw failure;
+            } } : {}),
           }), (error) => error === failure || (error.status === 500 && error.sme_origin === 'persistence'));
-          const hadDurableReply = mode === 'response-saved-interruption';
+          const hadDurableReply = mode === 'response-saved-interruption' || shapeReplay;
           assert.equal(saved.catch_up_checkpoint.next_source_offset, 0);
           const sessionLeaf = Object.values(saved.ledger.obligations).find((leaf) => leaf.tier === 'session');
-          assert.equal(sessionLeaf.current_state, hadDurableReply ? 'provider_response_received' : 'provider_running');
+          assert.equal(sessionLeaf.current_state, shapeReplay ? 'pending_recovery'
+            : hadDurableReply ? 'provider_response_received' : 'provider_running');
           const attemptId = sessionLeaf.provider_attempt_lineage.at(-1);
           assert.equal(saved.provider_completion_journal.entries[attemptId].response_text != null, hadDurableReply);
           rollbackCatchUpTransaction(transaction);
@@ -616,24 +696,25 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
           assert.equal(blocked.resume_eligible, false);
           assert.equal(blocked.next_executable_action, null);
           assert.ok(blocked.resume_blockers.some((item) => item.reason_code === 'canonical_action_has_no_handler'));
-          const result = await runSessionActionController({
-            read_ledger: () => metadata.ledger, source_range: range,
-            extract: (selected) => executeSessionTier(messages, null, {
-              executionContext: makeExecutionContext('response-resumed', selected.action),
-            }, extractSessionMemories),
-            aggregate: () => assert.fail('single leaf does not aggregate'),
-          });
+          const result = await runSession('response-resumed');
           assert.equal(result.status, 'complete');
           assert.equal(result.history.length, 1);
           assert.equal(result.history[0].selected.action, next);
           assert.equal(result.history[0].selected.provider_call_required, !hadDurableReply);
-          assert.equal(result.history[0].result.value.added, 1);
+          assert.equal(result.history[0].result.value.added, shapeReplay ? 2 : 1);
           metadata.catch_up_checkpoint.run_manifest.obligation_ledger = metadata.ledger;
           stageMemorizeSourceCheckpoint(metadata.catch_up_checkpoint, coverageOptions);
           await saveChatMetadata(context);
           await commitCatchUpTransaction(transaction);
           assert.equal(saved.catch_up_checkpoint.next_source_offset, 20);
-          assert.equal(saved.sessionMemories.length, 1);
+          assert.equal(saved.sessionMemories.length, shapeReplay ? 2 : 1);
+          if (shapeReplay) {
+            assertSplitRecords(attemptId);
+            assert.deepEqual(saved.sessionMemories.map((record) => record.id), proposedShapeIds);
+            const alreadyComplete = await runSession('shape-after-completion');
+            assert.equal(alreadyComplete.status, 'complete');
+            assert.equal(alreadyComplete.history.length, 0);
+          }
           assert.deepEqual(saved.saved_records.map((record) => record.id), [recordId]);
           assert.equal(calls, 1);
           assert.equal(sessionCalls, hadDurableReply ? 1 : 2);

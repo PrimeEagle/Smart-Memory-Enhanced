@@ -238,11 +238,22 @@ test('automatic recovery in progress accounts for the failed obligation without 
 test('representation-only candidate repair requires no provider call', () => {
   const first = 'A'.repeat(120) + '.';
   const second = 'B'.repeat(120) + '.';
-  const repaired = repairSessionCandidateShapes([{ type: 'detail', content: `${first} ${second}`, source_message_indices: [2] }]);
+  const candidate = { id: 'provisional-id', type: 'detail', content: `${first} ${second}`,
+    source_message_indices: [2], candidate_identity: { candidate_id: 'parser-candidate' } };
+  const options = { recordScope: 'provider-attempt' };
+  const repaired = repairSessionCandidateShapes([candidate], options);
   assert.equal(repaired.repaired_count, 1);
   assert.equal(repaired.records.length, 2);
   assert.equal(repaired.rejected.length, 0);
   assert.deepEqual(repaired.records.map((item) => item.source_message_indices), [[2], [2]]);
+  assert.deepEqual(repaired.records.map((item) => item.candidate_identity.candidate_id),
+    ['parser-candidate', 'parser-candidate']);
+  assert.equal(new Set(repaired.records.map((item) => item.id)).size, 2);
+  assert.equal(new Set(repaired.records.map((item) => item._citation_candidate_id)).size, 2);
+  assert.ok(repaired.records.every((item) => item.id !== candidate.id));
+  assert.deepEqual(repairSessionCandidateShapes([{ ...candidate, id: 'new-provisional-id' }], options), repaired);
+  assert.notEqual(repairSessionCandidateShapes([candidate], { recordScope: 'other-attempt' }).records[0].id,
+    repaired.records[0].id);
 });
 
 test('genuinely invalid single claim remains bounded recovery work', () => {

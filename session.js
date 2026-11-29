@@ -1562,12 +1562,17 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
     // Assign parser-stage identities before any deterministic representation
     // repair so a downstream split or rejection cannot rewrite parser history.
     for (const [index, candidate] of parsedCandidates.entries()) {
-      candidate._citation_candidate_id ??= `session-candidate:${coverageBase.source_fingerprint}:${index}:${stableCitationClaimHash(candidate)}`;
+      // The extraction reply cannot choose a local association key. The key
+      // also has to round-trip through the citation-repair tag grammar.
+      candidate._citation_candidate_id = candidateIdentityOf(candidate)
+        ?? `session-candidate-${coverageBase.source_fingerprint}-${index}`;
       assignCandidateIdentity(candidate, candidate._citation_candidate_id);
     }
     const parserAcceptedCandidateIds = [...new Set(parsedCandidates
       .map((candidate) => candidate._citation_candidate_id))];
-    const shapeRepair = repairSessionCandidateShapes(parsedCandidates);
+    const shapeRepair = repairSessionCandidateShapes(parsedCandidates, {
+      recordScope: lifecycleAttemptId ?? coverageBase.source_fingerprint,
+    });
     parsedCandidates = shapeRepair.records;
     if (sessionDiagnostics && shapeRepair.repaired_count) {
       sessionDiagnostics.localCandidateShapeRepairs = (sessionDiagnostics.localCandidateShapeRepairs ?? 0)
@@ -1578,19 +1583,21 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
       provider_attempt_id: lifecycleAttemptId,
       lifecycle: { parser_accepted_candidate_ids: parserAcceptedCandidateIds },
     });
-    const initiallyParsedCount = parserAcceptedCandidateIds.length;
+    const candidateWorkCount = parsedCandidates.length + shapeRepair.rejected.length;
     const terminalRecords = new Map();
     const recordTerminalCandidate = (candidate, disposition, reason = null) => {
       const candidateId = candidate?._citation_candidate_id;
       if (!candidateId || terminalRecords.has(candidateId)) return false;
-      terminalRecords.set(candidateId, { candidate_id: candidateId, terminal_disposition: disposition, reason });
+      terminalRecords.set(candidateId, { candidate_id: candidateId, parser_candidate_id: candidateIdentityOf(candidate),
+        terminal_disposition: disposition, reason });
       return true;
     };
     for (const rejected of shapeRepair.rejected) {
       recordTerminalCandidate(rejected.candidate, 'rejected_malformed', rejected.reason_code);
     }
-    parsedCandidateCount = initiallyParsedCount;
-    if (sessionDiagnostics) sessionDiagnostics.emitted = (sessionDiagnostics.emitted ?? 0) + parsedCandidates.length;
+    parsedCandidateCount = candidateWorkCount;
+    if (sessionDiagnostics) sessionDiagnostics.emitted = (sessionDiagnostics.emitted ?? 0) + candidateWorkCount;
+    recordDisposition('malformed_candidate', shapeRepair.rejected.length);
     // When the provider produced otherwise parseable session records but
     // omitted every citation, ask once for the *same records only* with their
     // source indices. Do not rerun extraction or persist uncited candidates.
@@ -1630,7 +1637,7 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
       }
       const formatRepairLines = (candidates) => candidates.map((candidate) => {
         const entities = (candidate._raw_entity_names ?? []).length ? `:entity=${candidate._raw_entity_names.join(',')}` : '';
-        candidate._citation_claim_hash ??= stableCitationClaimHash(candidate);
+        candidate._citation_claim_hash = stableCitationClaimHash(candidate);
         return `[${candidate.type}:${candidate.importance}:${candidate.expiration}:candidate_id=${candidate._citation_candidate_id}:claim_hash=${candidate._citation_claim_hash}${entities}] ${candidate.content}`;
       }).join('\n');
       const buildRepairPrompt = (candidates, retry = false) => `[SESSION CITATION REPAIR${retry ? ' - single candidate retry' : ''} - strict JSON lines only.]\n\nThe following session-memory items were already extracted from the numbered source excerpt below, but their required citations were omitted. Return exactly one JSON object per supplied candidate_id and no prose or markdown. Preserve candidate_id and claim_hash exactly. The original stored candidate is authoritative: its claim will never be replaced from your response. For every item return either {"candidate_id":"...","claim_hash":"...","citations":[12,15],"failure_reason":null} using one or more supporting excerpt indices, or {"candidate_id":"...","claim_hash":"...","citations":[],"failure_reason":"unsupported_by_provided_sources"}. Do not add, remove, reword, or combine memories; do not reorder them.\n\nSOURCE EXCERPT:\n${chatHistory}\n\nITEMS TO CITE:\n${formatRepairLines(candidates)}`;
@@ -1837,7 +1844,7 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
     // candidates disappear from diagnostics.  Every parsed item gets one
     // disposition: accepted later, rejected by validation, or quarantined.
     const citedCandidates = parsedCandidates.filter((candidate) => (candidate.source_message_indices ?? []).length > 0);
-    const missingProvenance = Math.max(0, initiallyParsedCount - citedCandidates.length);
+    const missingProvenance = Math.max(0, parsedCandidates.length - citedCandidates.length);
     if (sessionDiagnostics) {
       sessionDiagnostics.missingProvenance = (sessionDiagnostics.missingProvenance ?? 0) + missingProvenance;
       sessionDiagnostics.repairRecovered = (sessionDiagnostics.repairRecovered ?? 0) + repairRecovered;
@@ -1898,6 +1905,15 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
     // rejection class. This prevents an accounting gap from being reported as
     // clean quality while retaining a bounded diagnostic reason for follow-up.
     for (const candidate of parsedCandidates) recordTerminalCandidate(candidate, 'rejected_other', 'no_terminal_assignment');
+    const acceptedParserIds = new Set(incoming.map(candidateIdentityOf));
+    const rejectedParserIdsFor = (matches) => [...new Set([...terminalRecords.values()]
+      .filter((entry) => matches(entry.terminal_disposition)
+        && !acceptedParserIds.has(entry.parser_candidate_id))
+      .map((entry) => entry.parser_candidate_id))];
+    const rejectionEvidence = {
+      downstream_rejected_candidate_ids: rejectedParserIdsFor((disposition) => disposition.startsWith('rejected_')),
+      duplicate_candidate_ids: rejectedParserIdsFor((disposition) => disposition === 'rejected_duplicate'),
+    };
     if (sessionDiagnostics) {
       const pipeline = sessionDiagnostics.session_citation_pipeline ?? {
         candidates_emitted: 0, initially_valid: 0, initial_provenance_failures: 0,
@@ -1910,8 +1926,8 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
       };
       const terminalValues = [...terminalRecords.values()];
       const unrepaired = terminalValues.filter((entry) => entry.terminal_disposition === 'rejected_missing_provenance').length;
-      pipeline.candidates_emitted += initiallyParsedCount;
-      pipeline.initially_valid += initiallyParsedCount - uncitedCandidates.length;
+      pipeline.candidates_emitted += candidateWorkCount;
+      pipeline.initially_valid += parsedCandidates.length - uncitedCandidates.length;
       pipeline.initial_provenance_failures += uncitedCandidates.length;
       pipeline.repair_eligible += repairEligibleCount;
       pipeline.repair_attempted += repairEligibleCount;
@@ -1997,24 +2013,17 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
           downstream_validation_result: 'validated_duplicate_only_no_update',
           persistence_result: 'not_required_validated_no_update', coverage_result: 'safely_committed',
           metrics: { rejected_duplicates: verificationDispositions.duplicate_same_pass + verificationDispositions.duplicate_existing },
-          lifecycle: {
-            downstream_rejected_candidate_ids: [...terminalRecords.values()]
-              .filter((entry) => entry.terminal_disposition.startsWith('rejected_'))
-              .map((entry) => entry.candidate_id),
-            duplicate_candidate_ids: [...terminalRecords.values()]
-              .filter((entry) => entry.terminal_disposition === 'rejected_duplicate')
-              .map((entry) => entry.candidate_id),
-          },
+          lifecycle: rejectionEvidence,
         });
         recordCompletedCoverage('completed_validated_no_update');
         healthFinish({ terminal_health: 'completed', persistence: 'not_needed',
           provider_outcome: 'completed_validated_no_update', parser_outcome: 'accepted',
-          candidates: { emitted: initiallyParsedCount, accepted: 0 } });
+          candidates: { emitted: candidateWorkCount, accepted: 0 } });
         return 0;
       }
       markProviderDownstreamOutcome(providerMetadata, rootObligationId, {
         validation_accepted: false, persistence_committed: false,
-        rejected_count: Math.max(1, initiallyParsedCount), reason_code: pendingReason,
+        rejected_count: Math.max(1, candidateWorkCount), reason_code: pendingReason,
         unresolved_semantic_requirements: true,
         candidate_shape_repair_count: shapeRepair.repaired_count,
         next_eligible_action: 'dispatch_provider_request',
@@ -2025,15 +2034,8 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
         persistence_result: 'not_committed', coverage_result: 'pending',
         exact_reason_code: pendingReason,
         next_eligible_action: 'dispatch_provider_request',
-        metrics: { downstream_rejected_records: Math.max(1, initiallyParsedCount), local_shape_repairs: shapeRepair.repaired_count },
-        lifecycle: {
-          downstream_rejected_candidate_ids: [...terminalRecords.values()]
-            .filter((entry) => entry.terminal_disposition.startsWith('rejected_'))
-            .map((entry) => entry.candidate_id),
-          duplicate_candidate_ids: [...terminalRecords.values()]
-            .filter((entry) => entry.terminal_disposition === 'rejected_duplicate')
-            .map((entry) => entry.candidate_id),
-        },
+        metrics: { downstream_rejected_records: Math.max(1, candidateWorkCount), local_shape_repairs: shapeRepair.repaired_count },
+        lifecycle: rejectionEvidence,
       });
       updateCompletionJournal(providerAttempt, {
         validation: { status: 'rejected', reason_code: pendingReason },
@@ -2070,13 +2072,8 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
       exact_reason_code: 'persistence_pending',
       metrics: { downstream_valid_records: incoming.length, local_shape_repairs: shapeRepair.repaired_count },
       lifecycle: {
-        downstream_accepted_candidate_ids: incoming.map((candidate) => candidate._citation_candidate_id),
-        downstream_rejected_candidate_ids: [...terminalRecords.values()]
-          .filter((entry) => entry.terminal_disposition.startsWith('rejected_'))
-          .map((entry) => entry.candidate_id),
-        duplicate_candidate_ids: [...terminalRecords.values()]
-          .filter((entry) => entry.terminal_disposition === 'rejected_duplicate')
-          .map((entry) => entry.candidate_id),
+        downstream_accepted_candidate_ids: [...acceptedParserIds],
+        ...rejectionEvidence,
       },
     });
 
@@ -2229,6 +2226,7 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
     const durableRecordCandidateMap = Object.fromEntries(newlyAddedMemories
       .filter((memory) => memory.id && candidateIdentityOf(memory))
       .map((memory) => [String(memory.id), candidateIdentityOf(memory)]));
+    const acceptedPersistedParserIds = [...new Set(Object.values(durableRecordCandidateMap))];
     const sourceProvenance = { source_indices: sourceMessages
       .map((message) => message.__sme_original_index).filter(Number.isInteger) };
     const persistenceCompletionDetails = {
@@ -2246,7 +2244,7 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
       },
       validation_outcome: {
         status: unresolvedPartialFragments > 0 ? 'partial' : 'accepted',
-        accepted_candidate_ids: Object.values(durableRecordCandidateMap),
+        accepted_candidate_ids: acceptedPersistedParserIds,
       },
       persistence_outcome: {
         status: addedRecordIds.length ? 'committed' : 'not_required',
@@ -2315,10 +2313,10 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
     updateCompletionJournal(providerAttempt, {
       parser_accepted_candidate_ids: parserAcceptedCandidateIds,
       validation: { status: 'accepted', accepted_count: incoming.length },
-      validation_accepted_candidate_ids: Object.values(durableRecordCandidateMap),
+      validation_accepted_candidate_ids: acceptedPersistedParserIds,
       validated_record_identities: incoming.map((memory) => ({
         id: memory.id ?? null,
-        candidate_id: memory._citation_candidate_id ?? durableRecordCandidateMap[memory.id] ?? null,
+        candidate_id: candidateIdentityOf(memory),
         source_message_indices: memory.source_message_indices ?? [],
       })),
       persistence: {

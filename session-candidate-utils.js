@@ -1,5 +1,11 @@
-/** Deterministic representation-only repair for Session candidates. */
-export function repairSessionCandidateShapes(candidates = [], maximumLength = 240) {
+import { candidateIdentityOf } from './candidate-identity.js';
+
+/**
+ * Split representation, not evidence: every part keeps the parser identity
+ * but gets its own citation work key and durable storage ID. The scope is
+ * the producing attempt, which stays the same on journal replay.
+ */
+export function repairSessionCandidateShapes(candidates = [], { maximumLength = 240, recordScope } = {}) {
   const records = [];
   const rejected = [];
   let repairedCount = 0;
@@ -34,11 +40,16 @@ export function repairSessionCandidateShapes(candidates = [], maximumLength = 24
       rejected.push({ candidate, reason_code: 'invalid_candidate_shape' });
       continue;
     }
-    records.push(...parts.map((part, index) => ({
-      ...candidate, content: part,
-      _shape_repair_parent_index: index,
-      _shape_repair_part_count: parts.length,
-    })));
+    const parserId = candidateIdentityOf(candidate);
+    if (!parserId || !recordScope) throw new TypeError('Session shape splitting requires parser identity and record scope.');
+    records.push(...parts.map((part, index) => {
+      const workId = `${parserId}-part-${index + 1}`;
+      return {
+        ...candidate, content: part,
+        id: `session-part:${encodeURIComponent(recordScope)}:${workId}`,
+        _citation_candidate_id: workId,
+      };
+    }));
     repairedCount++;
   }
   return { records, rejected, repaired_count: repairedCount };

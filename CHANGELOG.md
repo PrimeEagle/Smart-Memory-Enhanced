@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.103] - 2026-11-29
+
+- Fixed a Memorize Chat blocker where splitting an oversized Session candidate copied its record ID, causing the write to be rejected. Each resulting record now gets a stable storage ID and a separate citation key while retaining its link to the original parser candidate.
+- Added integration tests for replay after an interrupted Session write, without duplicate records or a repeated extraction request. The tests also verify that a repaired citation for one record does not carry over to another.
+
 ## [0.9.102] - 2026-11-28
 
 - Memorize Chat now splits a Session source window when a structured retry returns truncated JSON, before spending another attempt on the same window. Split limits still apply, and completed Long-Term work is not repeated.
