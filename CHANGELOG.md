@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.104] - 2026-11-29
+
+- Fixed a Short-Term finalization error after source extraction completed. The summary writer now saves the candidate identity from the validated persistence command instead of writing an undefined value into chat metadata.
+- Memorize Chat now rejects non-serializable staged metadata before checkpoint and commit writes, preserving the last safe boundary and reporting the exact invalid field.
+- Added integration tests for invalid metadata at both save boundaries and for reloading a saved Short-Term summary and processing only the unsummarized tail.
+
 ## [0.9.103] - 2026-11-29
 
 - Fixed a Memorize Chat blocker where splitting an oversized Session candidate copied its record ID, causing the write to be rejected. Each resulting record now gets a stable storage ID and a separate citation key while retaining its link to the original parser candidate.

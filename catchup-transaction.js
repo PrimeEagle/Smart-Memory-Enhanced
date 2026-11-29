@@ -7,11 +7,14 @@ import { getRequestHeaders, saveChat, saveSettingsDebounced } from '../../../../
 import { extension_settings } from '../../../extensions.js';
 import { MODULE_NAME, META_KEY } from './constants.js';
 import { createTransactionLease, inspectTransactionLease } from './catchup-transaction-lease.js';
-import { cloneSerializableDomain } from './serializable-domain.js';
+import { assertSerializableDomain, cloneSerializableDomain } from './serializable-domain.js';
 
+const transactionDataBoundary = (path) => ({ path, stage: 'transaction_state_snapshot',
+  operation_type: 'memorize_transaction' });
 const cloneTransactionData = (value, path = '$.transaction_state') =>
-  cloneSerializableDomain(value, { path, stage: 'transaction_state_snapshot',
-    operation_type: 'memorize_transaction' });
+  cloneSerializableDomain(value, transactionDataBoundary(path));
+const metadataSnapshotPath = '$.transaction.metadata_before';
+const settingsSnapshotPath = '$.transaction.settings_before';
 
 let activeTransaction = null;
 let transactionSequence = 0;
@@ -74,8 +77,8 @@ export function beginCatchUpTransaction(context, ownership = {}) {
     settled_at: null,
     context,
     metadataExisted: Object.prototype.hasOwnProperty.call(context.chatMetadata ?? {}, META_KEY),
-    metadataBefore: cloneTransactionData(context.chatMetadata?.[META_KEY] ?? {}, '$.transaction.metadata_before'),
-    settingsBefore: cloneTransactionData(extension_settings[MODULE_NAME] ?? {}, '$.transaction.settings_before'),
+    metadataBefore: cloneTransactionData(context.chatMetadata?.[META_KEY] ?? {}, metadataSnapshotPath),
+    settingsBefore: cloneTransactionData(extension_settings[MODULE_NAME] ?? {}, settingsSnapshotPath),
     metadataDirty: false,
     durableCheckpointCount: 0,
   };
@@ -152,7 +155,7 @@ export function rollbackCatchUpTransaction(transaction) {
   try {
     if (!context.chatMetadata) context.chatMetadata = {};
     if (metadataExisted) context.chatMetadata[META_KEY] = cloneTransactionData(
-      metadataBefore, '$.transaction.metadata_before');
+      metadataBefore, metadataSnapshotPath);
     else delete context.chatMetadata[META_KEY];
     restoreObject(extension_settings[MODULE_NAME], settingsBefore);
     transaction.state = 'rolled_back';
@@ -207,6 +210,8 @@ export async function commitCatchUpTransaction(transaction) {
   }
   try {
     if (transaction.metadataDirty) {
+      assertSerializableDomain(transaction.context.chatMetadata?.[META_KEY] ?? {},
+        transactionDataBoundary(metadataSnapshotPath));
       if (transaction.context.groupId) await saveGroupChatDirect(transaction.context);
       else await saveChat();
     }
@@ -260,16 +265,20 @@ export function recoverStaleCatchUpTransaction(context, {
 export async function checkpointCatchUpTransaction(transaction) {
   if (!transaction || transaction !== activeTransaction || transaction.state !== 'active') throw new Error('Cannot checkpoint an inactive catch-up transaction.');
   try {
+    // Validate and capture the next rollback boundary before any host write.
+    // A JSON serializer can silently omit invalid values such as undefined.
+    const metadataBefore = cloneTransactionData(
+      transaction.context.chatMetadata?.[META_KEY] ?? {}, metadataSnapshotPath);
+    const settingsBefore = cloneTransactionData(
+      extension_settings[MODULE_NAME] ?? {}, settingsSnapshotPath);
     saveSettingsDebounced();
     saveSettingsDebounced.flush?.();
     if (transaction.metadataDirty) {
       if (transaction.context.groupId) await saveGroupChatDirect(transaction.context);
       else await saveChat();
     }
-    transaction.metadataBefore = cloneTransactionData(
-      transaction.context.chatMetadata?.[META_KEY] ?? {}, '$.transaction.metadata_before');
-    transaction.settingsBefore = cloneTransactionData(
-      extension_settings[MODULE_NAME] ?? {}, '$.transaction.settings_before');
+    transaction.metadataBefore = metadataBefore;
+    transaction.settingsBefore = settingsBefore;
     transaction.metadataDirty = false;
     transaction.durableCheckpointCount++;
   } catch (error) {

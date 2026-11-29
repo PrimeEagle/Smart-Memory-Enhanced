@@ -45,6 +45,7 @@ import { getContext, extension_settings } from '../../../extensions.js';
 import { saveChatMetadata } from './catchup-transaction.js';
 import { executeFeaturePersistence, prepareFeaturePersistenceCommand }
   from './feature-persistence.js';
+import { assignCandidateIdentity } from './candidate-identity.js';
 import { getTokenCountAsync } from '../../../tokenizers.js';
 import { estimateTokens, MODULE_NAME, PROMPT_KEY_SHORT, META_KEY } from './constants.js';
 import { cloneSerializableDomain } from './serializable-domain.js';
@@ -517,13 +518,15 @@ export async function runCompaction({ includeLastMessage = false, checkpointEach
           checkpoint: meta.shortterm_compaction_checkpoint ?? null,
           identity: meta.shortterm_summary_identity ?? null,
         }, { path: '$.feature_snapshot.shortterm', stage: 'feature_snapshot', operation_type: 'shortterm' }),
-        apply: () => {
+        apply: (prepared) => {
+          // The prepared effect owns the candidate mapping; input records
+          // are intentionally not decorated by the command builder.
+          const { candidate_identity: identity } = assignCandidateIdentity({},
+            prepared.persistence_outcome.durable_record_candidate_map[record.id]);
           meta.summary = summary;
           meta.summaryEnd = nextSummaryEnd;
           meta.summaryUpdated = Date.now();
-          meta.shortterm_summary_identity = cloneSerializableDomain(record.candidate_identity, {
-            path: '$.shortterm_summary_identity', stage: 'feature_apply', operation_type: 'shortterm',
-          });
+          meta.shortterm_summary_identity = identity;
           if (checkpoint) meta.shortterm_compaction_checkpoint = checkpoint(meta.summaryUpdated);
           else delete meta.shortterm_compaction_checkpoint;
         }, persist: () => saveChatMetadata(context),

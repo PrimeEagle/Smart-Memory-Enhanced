@@ -28,6 +28,7 @@ import { deriveMemorizeResumeProgress, snapshotMemorizeResumeProgress } from '..
 const transactionUrl = new URL('../catchup-transaction.js', import.meta.url).href;
 const longtermRuntimeUrl = new URL('../multi-owner-longterm-runtime.js', import.meta.url).href;
 const sessionRuntimeUrl = new URL('../session.js', import.meta.url).href;
+const compactionRuntimeUrl = new URL('../compaction.js', import.meta.url).href;
 const registryRuntimeUrl = new URL('../graph-migration.js', import.meta.url).href;
 const loggingUrl = new URL('../logging.js', import.meta.url).href;
 const stub = (source) => ({ shortCircuit: true, url: `data:text/javascript,${encodeURIComponent(source)}` });
@@ -112,6 +113,23 @@ test('finalization publishes the settled Resume decision over the provisional ex
 });
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
+    if (context.parentURL === compactionRuntimeUrl) {
+      if (specifier === '../../../../script.js') return stub(
+        'export const getMaxContextSize = () => 8192, setExtensionPrompt = () => {}, extension_prompt_types = {}, extension_prompt_roles = {};');
+      if (specifier === '../../../extensions.js') return stub(
+        `export const extension_settings = {${JSON.stringify(MODULE_NAME)}: {compaction_response_length:500}};
+         export const getContext = () => globalThis.smeTestExtractionContext;`);
+      if (specifier === '../../../tokenizers.js') return stub('export const getTokenCountAsync = () => 1;');
+      if (specifier === './generate.js') return stub(
+        `export const generateMemorySummarize = (...args) => globalThis.smeTestCompactionProvider(...args);
+         export const getMemoryInputBudget = () => globalThis.smeTestCompactionBudget;
+         export const memory_sources = {main:'main',connection_profile:'connection_profile'};
+         export const getMemorySource = () => 'main';`);
+      if (specifier === './longterm.js') return stub('export const loadCharacterMemories = () => [];');
+      if (specifier === './unified-inject.js') return stub('export const invalidateUnifiedCache = () => {};');
+      if (specifier === './prompt-config.js') return stub('export const applyPromptOverride = prompt => prompt, PROMPT_TASKS = {};');
+      if (specifier === './macros.js') return stub('export const MACRO_NAMES = {}, setMacroContent = () => {}, isMacroActive = () => false;');
+    }
     if ([registryRuntimeUrl, loggingUrl, longtermRuntimeUrl, sessionRuntimeUrl].includes(context.parentURL)
       && specifier === '../../../extensions.js') return stub(
       `export const extension_settings = {${JSON.stringify(MODULE_NAME)}: {session_enabled:true}};
@@ -171,8 +189,119 @@ const {
 } = await import(transactionUrl);
 const { extractAndStoreMultiOwnerMemories } = await import(longtermRuntimeUrl);
 const { extractSessionMemories } = await import(sessionRuntimeUrl);
+const { runCompaction } = await import(compactionRuntimeUrl);
 const { saveCharacterEntityRegistry, loadCharacterEntityRegistry } = await import(registryRuntimeUrl);
 hooks.deregister();
+
+for (const boundary of ['checkpoint', 'commit']) {
+  test(`non-serializable metadata at ${boundary} never reaches the host save`, async () => {
+    const prior = { catch_up_checkpoint: { next_source_offset: 422 }, marker: 'last safe state' };
+    const context = { chatId: 'snapshot-boundary', chatMetadata: { [META_KEY]: structuredClone(prior) } };
+    const oldSave = globalThis.smeTestSaveChat;
+    let hostSaves = 0;
+    globalThis.smeTestSaveChat = async () => { hostSaves++; };
+    const transaction = beginCatchUpTransaction(context);
+    const stage = async () => {
+      context.chatMetadata[META_KEY].catch_up_checkpoint.next_source_offset = 423;
+      context.chatMetadata[META_KEY].invalid_effect = undefined;
+      await saveChatMetadata(context);
+    };
+    try {
+      const save = boundary === 'checkpoint'
+        ? mutateAndCheckpointCatchUpTransaction(transaction, createCatchUpTransactionLease(transaction), stage)
+        : stage().then(() => commitCatchUpTransaction(transaction));
+      await assert.rejects(save, (error) => error.code === 'SME_NON_SERIALIZABLE_DOMAIN_DATA'
+        && error.sme_serialization_path === '$.transaction.metadata_before.invalid_effect'
+        && error.sme_failure_stage === 'transaction_state_snapshot'
+        && error.sme_origin === 'programming_error');
+      assert.equal(hostSaves, 0);
+      assert.deepEqual(context.chatMetadata[META_KEY], prior);
+      assert.equal(getActiveCatchUpTransactionSnapshot(), null);
+    } finally {
+      rollbackCatchUpTransaction(transaction);
+      globalThis.smeTestSaveChat = oldSave;
+    }
+  });
+}
+
+test('Short-Term production compaction commits serializable summary identity and reloads only the uncommitted tail', async () => {
+  const logical_run_id = 'shortterm-finalization';
+  const messages = Array.from({ length: 8 }, (_, index) => ({
+    name: 'Narrator', mes: `fixture-marker-${index} ${'filler sentence. '.repeat(95)}`,
+  }));
+  const checkpoint = { next_source_offset: messages.length, status: 'awaiting_manual_resume',
+    run_manifest: { logical_run_id, source_window: { message_count: messages.length },
+      obligation_ledger: createMemorizeExecutionAggregate(logical_run_id) } };
+  let context = { chatId: 'shortterm-finalization', chat: messages,
+    chatMetadata: { [META_KEY]: { catch_up_checkpoint: checkpoint,
+      sessionMemories: [{ id: 'existing-session', type: 'detail', content: 'Already committed.',
+        ts: 1, consolidated: false }] } } };
+  const previous = [globalThis.smeTestExtractionContext, globalThis.smeTestSaveChat,
+    globalThis.smeTestCompactionProvider, globalThis.smeTestCompactionBudget];
+  let disk = null;
+  const requests = [];
+  const committedBoundaries = [];
+  const interruption = new Error('interrupt after first durable Short-Term pass');
+  let tx;
+  globalThis.smeTestExtractionContext = context;
+  globalThis.smeTestCompactionBudget = 1350;
+  globalThis.smeTestSaveChat = async () => { disk = JSON.parse(JSON.stringify(context.chatMetadata[META_KEY])); };
+  globalThis.smeTestCompactionProvider = async (prompt, { task }) => {
+    assert.equal(task, 'shortterm_compaction');
+    requests.push([...prompt.matchAll(/fixture-marker-(\d+)/g)].map((match) => Number(match[1])));
+    return 'A durable, grounded summary of the conversation so far.';
+  };
+  const begin = () => beginCatchUpTransaction(context, { phase: 'shortterm_extraction', logical_run_id });
+  const run = (interrupt = false) => runCompaction({ includeLastMessage: true, checkpointEachPass: true,
+    onPassCommitted: async (pass) => {
+      const meta = context.chatMetadata[META_KEY];
+      const receipt = meta.durable_persistence_receipts.at(-1);
+      assert.equal(receipt.feature, 'shortterm');
+      assert.equal(receipt.durable_record_count, 1);
+      assert.equal(meta.shortterm_summary_identity.schema_version, 1);
+      assert.match(meta.shortterm_summary_identity.candidate_id, /^shortterm-candidate:/);
+      await commitCatchUpTransaction(tx);
+      tx = begin(); // Mirrors the real controller's next transaction snapshot.
+      assert.deepEqual(disk.shortterm_summary_identity, meta.shortterm_summary_identity);
+      assert.equal(disk.shortterm_compaction_checkpoint.summary_end, pass.summary_end);
+      committedBoundaries.push(pass.summary_end);
+      if (interrupt) throw interruption;
+    },
+  });
+  try {
+    const authority = deriveMemorizeRecoveryAuthority({ checkpoint,
+      ledger: checkpoint.run_manifest.obligation_ledger });
+    assert.equal(authority.next_executable_action, 'continue_finalization');
+    assert.equal(authority.source_traversal_pending, false);
+    tx = begin();
+    await assert.rejects(run(true), (error) => error === interruption);
+    const firstBoundary = disk.summaryEnd;
+    const firstIdentity = disk.shortterm_summary_identity;
+    assert.ok(firstBoundary > 0 && firstBoundary < messages.length);
+    rollbackCatchUpTransaction(tx);
+    context = { ...context, chatMetadata: { [META_KEY]: structuredClone(disk) } };
+    globalThis.smeTestExtractionContext = context;
+    tx = begin();
+    assert.ok(await run());
+    await commitCatchUpTransaction(tx);
+    assert.deepEqual(requests.flat(), messages.map((_, index) => index));
+    assert.equal(committedBoundaries.at(-1), messages.length);
+    assert.equal(disk.summaryEnd, messages.length);
+    assert.notEqual(disk.shortterm_summary_identity.candidate_id, firstIdentity.candidate_id);
+    assert.equal(disk.shortterm_compaction_checkpoint, undefined);
+    assert.equal(disk.catch_up_checkpoint.next_source_offset, messages.length);
+    assert.deepEqual(disk.sessionMemories.map((memory) => memory.id), ['existing-session']);
+    const priorCalls = requests.length;
+    tx = begin();
+    assert.equal(await run(), disk.summary);
+    await commitCatchUpTransaction(tx);
+    assert.equal(requests.length, priorCalls);
+  } finally {
+    if (tx) rollbackCatchUpTransaction(tx);
+    [globalThis.smeTestExtractionContext, globalThis.smeTestSaveChat,
+      globalThis.smeTestCompactionProvider, globalThis.smeTestCompactionBudget] = previous;
+  }
+});
 
 for (const boundary of ['checkpoint', 'commit']) {
   test(`group save HTTP 500 during ${boundary} preserves the previous boundary and original error`, async () => {
