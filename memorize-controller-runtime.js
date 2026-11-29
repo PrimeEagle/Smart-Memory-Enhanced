@@ -158,6 +158,8 @@ export function buildMemorizeControllerExit(runtime, input = {}) {
     operation_type: failure?.operation_type ?? null,
     resumable: input.resumable === true,
     next_eligible_action: input.next_eligible_action ?? null,
+    recovery_state: input.recovery_state ?? null,
+    resume_blocker_code: input.resume_blocker_code ?? null,
     at: input.at ?? Date.now(),
     finalize_transaction_evidence: input.finalize_transaction_evidence === true,
   };
@@ -167,6 +169,14 @@ export function buildMemorizeControllerExit(runtime, input = {}) {
       active_transaction_id: candidate.active_transaction_id,
       active_transaction_state: candidate.active_transaction_state,
       checkpoint_after: candidate.checkpoint_after,
+      // The first meaningful failure remains evidence; Resume is a decision
+      // about the settled checkpoint, never an attribute of that failure.
+      ...(candidate.recovery_state ? {
+        resumable: candidate.resumable,
+        next_eligible_action: candidate.next_eligible_action,
+        recovery_state: candidate.recovery_state,
+        resume_blocker_code: candidate.resume_blocker_code,
+      } : {}),
       at: candidate.at,
       finalize_transaction_evidence: true,
       transaction_evidence_finalized: true,

@@ -1442,6 +1442,12 @@ export function recordMemorizeControllerExit(ledgerValue, input = {}) {
       checkpoint_after: Number.isFinite(Number(input.checkpoint_after))
         ? Number(input.checkpoint_after) : existing.checkpoint_after,
       transaction_evidence_finalized: true,
+      ...(input.recovery_state ? {
+        resumable: input.resumable === true,
+        next_eligible_action: input.next_eligible_action ?? null,
+        recovery_state: input.recovery_state,
+        resume_blocker_code: input.resume_blocker_code ?? null,
+      } : {}),
       at: nowValue(input.at),
     });
     ledger.updated_at = existing.at;
@@ -1474,6 +1480,9 @@ export function recordMemorizeControllerExit(ledgerValue, input = {}) {
     operation_type: input.operation_type ?? null,
     stack_fingerprint: input.stack_fingerprint ?? null,
     next_eligible_action: input.next_eligible_action ?? null,
+    recovery_state: input.recovery_state ?? null,
+    resume_blocker_code: input.resume_blocker_code ?? null,
+    transaction_evidence_finalized: input.finalize_transaction_evidence === true,
     detail: input.detail ?? null,
   };
   ledger.controller_exits = [

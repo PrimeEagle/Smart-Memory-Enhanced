@@ -1029,12 +1029,17 @@ export async function recoverMalformedTaggedOutput({
     }
   }
 
-  let splitResult = null;
-  const repartitionSupported = /context|output[_ -]?size|truncat|source[_ -]?range[_ -]?complex/i
-    .test(String(lastReason ?? ''));
-  if ((!adaptiveProtocol || repartitionSupported) && !priorStages.has('structured_json_regeneration')
-    && splitWindow && splitDepth < MALFORMED_RECOVERY_LIMITS.maximum_split_depth) {
-    splitResult = await splitWindow({
+  const hasSourceSizeEvidence = (reason) =>
+    /context|output[_ -]?size|truncat|source[_ -]?range[_ -]?complex/i.test(String(reason ?? ''));
+  let splitConsidered = false;
+  const tryRepartition = async () => {
+    if (splitConsidered || !splitWindow
+      || splitDepth >= MALFORMED_RECOVERY_LIMITS.maximum_split_depth) return null;
+    splitConsidered = true;
+    // Settle the reply that motivated the split before publishing children.
+    // Resume must never see an active parent transmission and a child frontier.
+    await pendingAttemptSettlement;
+    const splitResult = await splitWindow({
       budget, nextDepth: splitDepth + 1, reason: lastReason,
       parentAttemptId: lastFailedAttempt?.attempt_id ?? originalAttempt?.attempt_id ?? null,
     });
@@ -1050,13 +1055,19 @@ export async function recoverMalformedTaggedOutput({
         progress_made: splitResult.progress_made,
       });
     }
+    return null;
+  };
+  if (hasSourceSizeEvidence(lastReason)
+    || (!adaptiveProtocol && !priorStages.has('structured_json_regeneration'))) {
+    const repartition = await tryRepartition();
+    if (repartition) return repartition;
   }
   // Once deterministic repartition reaches its minimum useful source window,
   // change the output representation rather than replaying the same failed
   // tagged request forever on every Resume. JSON is converted through the
   // ordinary parser and still requires source citations; it cannot invent or
   // bypass provenance.
-  if (!splitResult?.completed && !priorStages.has('structured_json_regeneration')) {
+  if (!priorStages.has('structured_json_regeneration')) {
     const jsonBudget = consumeMalformedRecoveryRequest(budget, 'structured_json_regeneration');
     if (jsonBudget.allowed) {
       const attempt = await beginSettledAttempt('structured_json_regeneration', ['structured_json_schema', 'minimum_window_terminal_rescue'], {
@@ -1167,14 +1178,14 @@ export async function recoverMalformedTaggedOutput({
             obligation_closure_reason: 'minimal_record_fallback_required' });
           lastFailedAttempt = attempt;
         } else {
-          lastReason = actualFormat === 'json' ? 'invalid_or_unsupported_json_schema'
-            : classifyTaggedResponseFailure(jsonResponse, { tier });
+          lastReason = responseShape.truncated_json ? 'truncated_json'
+            : actualFormat === 'json' ? 'invalid_or_unsupported_json_schema'
+              : classifyTaggedResponseFailure(jsonResponse, { tier });
           finishAttempt(attempt, { terminal_outcome: 'provider_response_malformed', malformed_reason: lastReason,
             recoverable: true, recovery_stage: 'structured_json_regeneration', response_text: jsonResponse,
             parser_paths_attempted: actualFormat === 'json'
               ? ['strict_json', 'supported_json_conversion'] : ['strict_json', 'strict_tagged_fallback'],
             local_normalization_paths_attempted: normalized?.paths_attempted?.map((item) => item.path) ?? [],
-            smaller_window_retry_followed: false,
             requested_output_format: `${tier}_json_records_v1`, actual_output_format: actualFormat,
             parser_selected: parserSelected, output_contract_followed: actualFormat === 'json',
             strict_parse_result: 'rejected', fallback_parse_result: actualFormat === 'json' ? null : 'rejected',
@@ -1182,11 +1193,18 @@ export async function recoverMalformedTaggedOutput({
             accepted_candidate_count: 0, rejected_candidate_count: rejectedCount,
             rejection_reasons: [...new Set(candidateRejections.flatMap((item) => item.reason_codes))],
             candidate_rejections: candidateRejections,
-            missing_required_results: true, obligation_closure_reason: 'minimal_record_fallback_required' });
+            missing_required_results: true, obligation_closure_reason: 'structured_output_rejected' });
           lastFailedAttempt = attempt;
         }
       }
     }
+  }
+
+  // A format correction can expose a size failure that the original reply
+  // did not have. Re-evaluate before consuming another same-window attempt.
+  if (hasSourceSizeEvidence(lastReason)) {
+    const repartition = await tryRepartition();
+    if (repartition) return repartition;
   }
 
   const minimalBudget = priorStages.has('minimal_record_regeneration')

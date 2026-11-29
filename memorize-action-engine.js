@@ -22,7 +22,7 @@ function orderedChildren(ledger, obligation) {
       - Number(right.source_range?.start ?? 0));
 }
 
-function selectWithin(ledger, obligation, root) {
+function selectWithin(ledger, obligation, root, recoveryDepth = 0) {
   if (!obligation) return null;
   if (obligation.checkpoint_eligible === true
     || TERMINAL_STATES.has(obligation.current_state)) return null;
@@ -32,7 +32,7 @@ function selectWithin(ledger, obligation, root) {
   });
   const children = orderedChildren(ledger, obligation);
   for (const child of children) {
-    const selected = selectWithin(ledger, child, root);
+    const selected = selectWithin(ledger, child, root, recoveryDepth + 1);
     if (selected) return selected;
   }
   if (children.length) return Object.freeze({
@@ -46,6 +46,7 @@ function selectWithin(ledger, obligation, root) {
     kind: contract?.provider_call_required === false ? 'local_action' : 'dispatch_leaf',
     reason_code: obligation.exact_reason_code ?? 'canonical_leaf_actionable', action,
     obligation: cloneActionData(obligation), root_obligation: cloneActionData(root),
+    recovery_depth: recoveryDepth,
     provider_call_required: contract?.provider_call_required !== false,
   });
 }
@@ -70,7 +71,7 @@ export function selectCanonicalMemorizeAction({ ledger, tier, source_range: sour
   if (!root) return Object.freeze({
     kind: 'dispatch_root', reason_code: 'root_obligation_not_registered',
     action: 'dispatch_provider_request', provider_call_required: true,
-    obligation: null, root_obligation: null,
+    obligation: null, root_obligation: null, recovery_depth: 0,
   });
   if (root.checkpoint_eligible === true || TERMINAL_STATES.has(root.current_state)) {
     return Object.freeze({ kind: 'complete', reason_code: 'root_obligation_terminal',

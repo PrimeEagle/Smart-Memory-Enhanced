@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.102] - 2026-11-28
+
+- Memorize Chat now splits a Session source window when a structured retry returns truncated JSON, before spending another attempt on the same window. Split limits still apply, and completed Long-Term work is not repeated.
+- Resume and exported diagnostics now agree on the settled recovery decision. When Resume is blocked, the export keeps the original failure and reports the blocker without advertising an executable action.
+- Added integration coverage for interruption before the split is saved and after the first child is committed. Both paths resume without repeating committed work or duplicating records.
+
 ## [0.9.101] - 2026-11-27
 
 - Session Resume and execution share one action registry for provider dispatch, retained-reply replay, and child aggregation. An unsupported action is blocked explicitly and never falls through to a provider request.

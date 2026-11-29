@@ -544,6 +544,35 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
         ...patch,
       });
     };
+    const declareRecoveryChildren = async (partitions, reason, parentAttemptId) => {
+      await emitLifecycleEvent('recovery_children_declared', {
+        children: partitions.map((child) => {
+          const childRange = sourceRange(child);
+          const fingerprint = sourceWindowFingerprint(child);
+          return {
+            obligation_id: `${rootObligationId}:leaf:${childRange.start}-${childRange.end}:${fingerprint}`,
+            tier: 'session', owner: null,
+            source_range: childRange, source_fingerprint: fingerprint,
+          };
+        }),
+      });
+      if (!execution.recovery.controller_owned) return;
+      const signal = new Error('Session recovery children were registered for controller dispatch.');
+      signal.code = 'SME_CANONICAL_GRAPH_ADVANCED';
+      signal.sme_operational_pause = true;
+      signal.sme_reason_code = 'canonical_recovery_children_declared';
+      signal.sme_obligation_id = leafObligationId;
+      signal.sme_request_diagnostics = {
+        root_obligation_id: rootObligationId,
+        source_range: { start: range.start, end: range.end, message_count: range.message_count },
+        repartition_reason: reason,
+        producing_attempt_id: parentAttemptId ?? null,
+        next_eligible_recovery_action: 'dispatch_provider_request',
+        provider_call_required: true,
+        controller_continuation_required: true,
+      };
+      throw signal;
+    };
     const splitWindow = async (reason, splitBudget = requestBudget, overflow = null, parentAttemptId = null) => {
       const providerRequestWasSent = reason === 'provider_reported_context_overflow';
       const splitCoverageBase = {
@@ -583,32 +612,7 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
         });
         throw pipeline.contextOverflowError();
       }
-      await emitLifecycleEvent('recovery_children_declared', {
-        children: split.partitions.map((child) => {
-          const childRange = sourceRange(child);
-          const fingerprint = sourceWindowFingerprint(child);
-          return {
-            obligation_id: `${rootObligationId}:leaf:${childRange.start}-${childRange.end}:${fingerprint}`,
-            tier: 'session', owner: null,
-            source_range: childRange, source_fingerprint: fingerprint,
-          };
-        }),
-      });
-      if (execution.recovery.controller_owned) {
-        const signal = new Error('Session context-overflow children were registered for controller dispatch.');
-        signal.code = 'SME_CANONICAL_GRAPH_ADVANCED';
-        signal.sme_operational_pause = true;
-        signal.sme_reason_code = 'canonical_recovery_children_declared';
-        signal.sme_obligation_id = rootObligationId;
-        signal.sme_request_diagnostics = {
-          root_obligation_id: rootObligationId,
-          source_range: { start: range.start, end: range.end, message_count: range.message_count },
-          next_eligible_recovery_action: 'resume_first_actionable_recovery_leaf',
-          provider_call_required: true,
-          controller_continuation_required: true,
-        };
-        throw signal;
-      }
+      await declareRecoveryChildren(split.partitions, reason, parentAttemptId);
       let added = 0;
       try {
         const schedule = await createMemorizeRecoveryScheduler().run({
@@ -714,26 +718,7 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
     const splitMalformedWindow = async ({ budget, nextDepth, reason, parentAttemptId }) => {
       const children = partitionMalformedSourceWindow(sourceMessages);
       if (!children.length) return { completed: false, reason: 'minimum_malformed_recovery_window_reached' };
-      await emitLifecycleEvent('recovery_children_declared', {
-        children: children.map((child) => {
-          const childRange = sourceRange(child);
-          const fingerprint = sourceWindowFingerprint(child);
-          return {
-            obligation_id: `${rootObligationId}:leaf:${childRange.start}-${childRange.end}:${fingerprint}`,
-            tier: 'session', owner: null,
-            source_range: childRange, source_fingerprint: fingerprint,
-          };
-        }),
-      });
-      if (execution.recovery.controller_owned) return {
-        completed: false,
-        paused: true,
-        reason: 'canonical_recovery_children_declared',
-        next_resumable_child: children[0] ? extractionRecoveryChildKey('session', 'chat', children[0]) : null,
-        unattempted_siblings: children.slice(1)
-          .map((child) => extractionRecoveryChildKey('session', 'chat', child)),
-        progress_made: true,
-      };
+      await declareRecoveryChildren(children, reason, parentAttemptId);
       let added = 0;
       const expectedChildKeys = children.map((child) => extractionRecoveryChildKey('session', 'chat', child));
       const schedule = await createMemorizeRecoveryScheduler().run({
@@ -1342,6 +1327,9 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
         },
         });
       } catch (recoveryError) {
+        // The malformed attempt was settled before the child graph was published.
+        // Leave that graph intact for the controller to select its next leaf.
+        if (recoveryError?.code === 'SME_CANONICAL_GRAPH_ADVANCED') throw recoveryError;
         const terminalAttempt = [...(providerMetadata?.live_memory_health
           ?.provider_attempt_audit?.recent_attempts ?? [])].reverse().find((attempt) =>
           attempt.child_obligation_id === leafObligationId

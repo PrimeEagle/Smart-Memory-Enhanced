@@ -103,6 +103,8 @@ export function createControllerExit(input = {}) {
     stack_fingerprint: nullable(input.stack_fingerprint),
     resumable: input.resumable === true,
     next_eligible_action: nullable(input.next_eligible_action),
+    recovery_state: nullable(input.recovery_state),
+    resume_blocker_code: nullable(input.resume_blocker_code),
     at: Number.isFinite(Number(input.at)) ? Number(input.at) : Date.now(),
     finalize_transaction_evidence: input.finalize_transaction_evidence === true,
     transaction_evidence_finalized: input.transaction_evidence_finalized === true,

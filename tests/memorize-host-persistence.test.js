@@ -4,11 +4,12 @@ import { registerHooks } from 'node:module';
 import { META_KEY, MODULE_NAME } from '../constants.js';
 import { runMemorizeStartupReleaseGate } from '../memorize-architecture-gates.js';
 import { finalizeMemorizeController } from '../memorize-controller-finalizer.js';
-import { selectDiagnosticsProjection } from '../memorize-projections.js';
+import { selectDiagnosticsProjection, selectRecoveryPresentation } from '../memorize-projections.js';
 import { retainResponseBeforeReceipt } from '../memorize-tier-pipeline.js';
 import { acknowledgeProviderCompletionLedger, recordProviderCompletion, exportProviderCompletionJournal, inspectProviderCompletionConsistency } from '../provider-completion-journal.js';
 import { settleOrphanedProviderAttempts, settleProviderTransportFailure } from '../provider-attempt-audit.js';
-import { applyMemorizeLifecycleEvent, createMemorizeObligationLedger,
+import { aggregateMemorizeObligationParents, applyMemorizeLifecycleEvent, createMemorizeObligationLedger,
+  recordMemorizeControllerExit,
   reconcileMemorizeRunningObligations } from '../memorize-obligation-ledger.js';
 import { selectMemorizeSourceTierWork, stageMemorizeSourceCheckpoint } from '../memorize-authority-model.js';
 import { createMemorizeExecutionContext } from '../memorize-execution-context.js';
@@ -19,7 +20,10 @@ import { prepareMemorizeUnitOfWork, markMemorizeRecordsApplied, commitMemorizeUn
 import { settleMemorizeTransactionCheckpoint } from '../memorize-transaction-settlement.js';
 import { runSessionActionController } from '../session-action-controller.js';
 import { executeSessionTier } from '../session-tier-runtime.js';
-import { deriveMemorizeRecoveryAuthority } from '../memorize-recovery-authority.js';
+import { deriveMemorizeRecoveryAuthority, selectMemorizeResumePreflight } from '../memorize-recovery-authority.js';
+import { buildMemorizeControllerExit, captureMemorizePrimaryFailure,
+  createMemorizeControllerRuntime } from '../memorize-controller-runtime.js';
+import { deriveMemorizeResumeProgress, snapshotMemorizeResumeProgress } from '../memorize-resume-progress.js';
 
 const transactionUrl = new URL('../catchup-transaction.js', import.meta.url).href;
 const longtermRuntimeUrl = new URL('../multi-owner-longterm-runtime.js', import.meta.url).href;
@@ -51,6 +55,59 @@ test('the first diagnostic save contains the recorded exit and exports its origi
     assert.equal(report.root_error.code, failure.code);
     assert.equal(report.root_error.message, failure.message);
     assert.equal(report.root_error.failure_stage, 'action_receipt');
+  }
+});
+
+test('finalization publishes the settled Resume decision over the provisional exit without replacing the failure', async () => {
+  for (const blocked of [true, false]) {
+    const logical_run_id = 'finalized-resume-decision';
+    const ledger = createMemorizeExecutionAggregate(logical_run_id);
+    const checkpoint = { status: 'awaiting_manual_resume', next_source_offset: 40,
+      run_manifest: { logical_run_id, obligation_ledger: ledger, source_window: { message_count: 60 } } };
+    const obligation = { logical_run_id,
+      obligation_id: 'session-40-59', tier: 'session', source_range: { start: 40, end: 59 },
+      source_fingerprint: 'session-range-fingerprint' };
+    assert.equal(applyMemorizeLifecycleEvent(ledger, obligation, {
+      type: 'obligation_registered',
+    }).applied, true);
+    assert.equal(applyMemorizeLifecycleEvent(ledger, obligation, {
+      type: 'recovery_required', exact_reason_code: 'truncated_json',
+      next_eligible_action: 'dispatch_provider_request',
+    }).applied, true);
+    if (blocked) {
+      const snapshot = snapshotMemorizeResumeProgress({ checkpoint, ledger });
+      checkpoint.resume_progress = deriveMemorizeResumeProgress(snapshot, snapshot);
+    }
+    const runtime = createMemorizeControllerRuntime({ logical_run_id, checkpoint });
+    const failure = Object.assign(new Error('Original controller failure'), { code: 'SME_TEST_FAILURE' });
+    captureMemorizePrimaryFailure(runtime, failure);
+    const record_exit = (value) =>
+      recordMemorizeControllerExit(ledger, buildMemorizeControllerExit(runtime, value));
+    record_exit({ reason_code: 'original_failure', classification: 'transaction_commit_failure',
+      resumable: true, next_eligible_action: 'dispatch_provider_request' });
+    let saved;
+    const result = await finalizeMemorizeController({ checkpoint, record_exit,
+      classification: 'awaiting_actionable_recovery',
+      persist_diagnostics: (value) => { saved = structuredClone(value); } });
+    assert.equal(saved.authority.resume_eligible, !blocked);
+    const presentation = selectRecoveryPresentation({ checkpoint,
+      manifest: checkpoint.run_manifest, recovery: { authoritative_recovery: saved.authority },
+      resumeEligibility: selectMemorizeResumePreflight(saved.authority,
+        () => assert.fail('exact Session recovery must bypass finalization preflight')),
+    });
+    assert.equal(presentation.disabled, blocked);
+    assert.equal(presentation.label, blocked ? 'Recovery Change Required' : 'Resume Incomplete Run');
+    assert.equal(checkpoint.status, blocked ? 'blocked_reconciliation_required' : 'awaiting_manual_resume');
+    assert.deepEqual(result.exit, saved.exit);
+    assert.equal(ledger.controller_exits.length, 1);
+    for (const exit of [saved.exit, runtime.controller_exit, ledger.controller_exits[0]]) {
+      assert.equal(exit.resumable, !blocked);
+      assert.equal(exit.next_eligible_action, blocked ? null : 'dispatch_provider_request');
+      assert.equal(exit.resume_blocker_code, blocked ? 'resume_no_progress_same_action' : null);
+      assert.equal(exit.reason_code, 'original_failure');
+      assert.equal(exit.classification, 'transaction_commit_failure');
+      assert.equal(exit.bounded_message, failure.message);
+    }
   }
 });
 const hooks = registerHooks({
@@ -187,15 +244,21 @@ for (const boundary of ['checkpoint', 'commit']) {
 }
 
 for (const mode of ['no-update', 'record', 'receipt-failure', 'transport-failure', 'internal-session-retry',
-  'response-save-failure', 'response-saved-interruption']) {
+  'response-save-failure', 'response-saved-interruption',
+  'truncated-structured-repartition', 'truncated-settlement-interruption']) {
 test(mode === 'record' ? 'both adapters replay local write failures and Session retries transport after reload'
   : mode === 'internal-session-retry' ? 'internal Session retry settles every attempt before the next registration'
+    : mode === 'truncated-structured-repartition' ? 'Session repartitions after truncated structured recovery and resumes the remaining child'
+    : mode === 'truncated-settlement-interruption' ? 'Session restores the split decision after interruption before publishing children'
     : `real Long-Term adapter: ${mode}`, async () => {
   const rejectReceipt = mode === 'receipt-failure';
   const rejectTransport = mode === 'transport-failure';
   const internalRetry = mode === 'internal-session-retry';
   const responseBoundary = mode.startsWith('response-');
-  const producesRecord = mode === 'record' || internalRetry || responseBoundary;
+  const interruptedBeforeSplit = mode === 'truncated-settlement-interruption';
+  const repartition = mode === 'truncated-structured-repartition' || interruptedBeforeSplit;
+  let interruptSplit = interruptedBeforeSplit;
+  const producesRecord = mode === 'record' || internalRetry || responseBoundary || repartition;
   const logical_run_id = 'real-longterm-first-chunk';
   let metadata = { active_catchup_run_id: logical_run_id,
     ledger: createMemorizeExecutionAggregate(logical_run_id) };
@@ -233,6 +296,7 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
       return result;
     });
   const failure = new Error('scripted local receipt failure');
+  const splitWriteFailure = new Error('scripted interruption before publishing Session child obligations');
   let calls = 0;
   const didReply = JSON.stringify(producesRecord ? {
     records: [{ owner: 'A', type: 'fact', content: 'A keeps a blue bicycle.',
@@ -240,13 +304,29 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
     no_update_owners: ['B'],
   } : { records: [], no_update_owners: ['A', 'B'] });
   try {
-    const makeExecutionContext = (page = 'real-longterm', action = 'dispatch_provider_request') => createMemorizeExecutionContext({
+    const makeExecutionContext = (page = 'real-longterm', action = 'dispatch_provider_request', selected = null) => createMemorizeExecutionContext({
       controller: { lifecycle_required: true, instance_id: 'controller:real-longterm',
         page_instance_id: `page:${page}`,
         transaction_id: transaction.transaction_id, transaction_generation: transaction.generation },
-      provider: { selected_recovery_action: action },
+      provider: {
+        selected_recovery_action: action,
+        ...(selected?.obligation ? {
+          root_obligation_id: selected.root_obligation.obligation_id,
+          root_source_range: selected.root_obligation.source_range,
+          root_source_fingerprint: selected.root_obligation.source_fingerprint,
+          parent_obligation_id: selected.obligation.parent_obligation_id,
+          resumed_pending_obligation: true,
+          request_kind: 'canonical_leaf_recovery',
+          changed_recovery_dimensions: ['source_range'],
+        } : {}),
+      },
+      recovery: { controller_owned: selected !== null, malformed_depth: selected?.recovery_depth },
       hooks: {
         obligation_event: async (event) => (await persist(() => {
+          if (event.type === 'recovery_children_declared' && interruptSplit) {
+            interruptSplit = false;
+            throw splitWriteFailure;
+          }
           const { provider_state_proposal: proposal, ...transition } = event;
           if (proposal) {
             metadata.live_memory_health ??= {};
@@ -420,6 +500,79 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
         assert.equal(work.longterm.dispatch, false);
         assert.equal(work.session.dispatch, true);
         let sessionCalls = 0;
+        if (repartition) {
+          const transmissions = [];
+          globalThis.smeTestSessionProvider = async (_prompt, { task }) => {
+            const running = Object.values(saved.ledger.obligations)
+              .find((item) => item.tier === 'session' && item.current_state === 'provider_running');
+            assert.ok(running, 'physical dispatch must have a durably registered leaf');
+            const { start, end } = running.source_range;
+            transmissions.push([start, end, task]);
+            if (start === 0 && end === 19) {
+              if (transmissions.length === 1) return '{"items":[]}';
+              assert.equal(task, 'session-malformed-structured-json-regeneration');
+              return '{"records":[{"type":"detail","content":"A left';
+            }
+            if (start === 0 && end === 9) {
+              return '[detail:2:session:sources=3] A left the spare key on the kitchen table.';
+            }
+            assert.deepEqual([start, end], [10, 19]);
+            return 'NONE';
+          };
+          const runSession = (page, cancelled) => runSessionActionController({
+            read_ledger: () => metadata.ledger, source_range: range, cancelled,
+            extract: (selected) => {
+              const window = selected.obligation?.source_range ?? range;
+              return executeSessionTier(messages.slice(window.start, window.end + 1), null, {
+                executionContext: makeExecutionContext(page, selected.action, selected),
+              }, extractSessionMemories);
+            },
+            aggregate: () => persist(() => aggregateMemorizeObligationParents(metadata.ledger)),
+          });
+          if (interruptedBeforeSplit) {
+            await assert.rejects(runSession('repartition'), (error) => error === splitWriteFailure);
+          } else {
+            const interrupted = await runSession('repartition', () => transmissions.length === 3);
+            assert.equal(interrupted.status, 'cancelled');
+            assert.equal(interrupted.history[0].result.reason_code, 'canonical_recovery_children_declared');
+            assert.equal(interrupted.history[0].result.evidence.repartition_reason, 'truncated_json');
+          }
+          assert.equal(saved.catch_up_checkpoint.next_source_offset, 0);
+          const attempts = saved.live_memory_health.provider_attempt_audit.recent_attempts
+            .filter((attempt) => attempt.tier === 'session');
+          assert.deepEqual(attempts.slice(0, 2).map((attempt) => attempt.malformed_reason),
+            ['json_returned_instead_of_tagged_records', 'truncated_json']);
+          assert.ok(attempts.every((attempt) => attempt.terminal_outcome !== 'running'));
+          assert.equal(saved.sessionMemories?.length ?? 0, interruptedBeforeSplit ? 0 : 1);
+          rollbackCatchUpTransaction(transaction);
+          metadata = structuredClone(saved);
+          context = { ...context, chatMetadata: { [META_KEY]: metadata } };
+          globalThis.smeTestExtractionContext = context;
+          transaction = beginCatchUpTransaction(context, { page_instance_id: 'page:child-resume' });
+          const authority = deriveMemorizeRecoveryAuthority({
+            checkpoint: { ...metadata.catch_up_checkpoint, status: 'awaiting_manual_resume' },
+            ledger: metadata.ledger,
+            provider_audit: metadata.live_memory_health.provider_attempt_audit,
+            provider_completion_journal: metadata.provider_completion_journal,
+          });
+          assert.equal(authority.resume_eligible, true);
+          assert.equal(authority.next_executable_action, 'dispatch_provider_request');
+          assert.equal(authority.pending_obligation.source_range.start, interruptedBeforeSplit ? 0 : 10);
+          assert.equal(selectMemorizeSourceTierWork(metadata.ledger, range, enabled_tiers).longterm.dispatch, false);
+          const resumed = await runSession('child-resume');
+          assert.equal(resumed.status, 'complete');
+          assert.deepEqual(transmissions.map(([start, end]) => [start, end]),
+            [[0, 19], [0, 19], [0, 9], [10, 19]]);
+          metadata.catch_up_checkpoint.run_manifest.obligation_ledger = metadata.ledger;
+          stageMemorizeSourceCheckpoint(metadata.catch_up_checkpoint, coverageOptions);
+          await saveChatMetadata(context);
+          await commitCatchUpTransaction(transaction);
+          assert.equal(saved.catch_up_checkpoint.next_source_offset, 20);
+          assert.equal(saved.sessionMemories.length, 1);
+          assert.deepEqual(saved.saved_records.map((record) => record.id), [recordId]);
+          assert.equal(calls, 1);
+          return;
+        }
         if (responseBoundary) {
           globalThis.smeTestSessionProvider = async () => {
             sessionCalls++;

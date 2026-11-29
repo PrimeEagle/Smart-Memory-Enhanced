@@ -295,8 +295,8 @@ import {
 } from './shortterm-recovery-utils.js';
 
 const SME_BUILD_IDENTITY = Object.freeze({
-  extension_version: '0.9.101',
-  build_fingerprint: 'sme-v0.9.101-session-action-registry-r1',
+  extension_version: '0.9.102',
+  build_fingerprint: 'sme-v0.9.102-session-truncation-recovery-r1',
   recovery_schema_version: SHORTTERM_RECOVERY_SCHEMA_VERSION,
   loaded_module_schema_versions: Object.freeze({
     shortterm_recovery: SHORTTERM_RECOVERY_SCHEMA_VERSION,
@@ -6634,6 +6634,7 @@ export function bindSettingsUI(ctrl) {
                       ? [] : ['source_range', `canonical_action_${actionIndex}`],
                   },
                   recovery: { completed_child_keys: completedOverflowChildren,
+                    malformed_depth: selected.recovery_depth,
                     controller_owned: true },
                   hooks: {
                     recovery_child_completed: recordCompletedRecoveryChild,

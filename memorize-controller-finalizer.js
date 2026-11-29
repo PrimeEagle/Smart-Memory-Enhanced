@@ -47,7 +47,10 @@ export async function finalizeMemorizeController(input = {}) {
       ? 'awaiting_actionable_recovery' : 'internal_exception'),
     resumable: authority.resume_eligible,
     obligation_id: authority.pending_obligation?.obligation_id ?? null,
-    next_eligible_action: authority.next_executable_action,
+    next_eligible_action: authority.resume_eligible ? authority.next_executable_action : null,
+    recovery_state: authority.state,
+    resume_blocker_code: authority.resume_blockers[0]?.reason_code ?? null,
+    finalize_transaction_evidence: true,
     primary_failure: primary,
     secondary_finalization_failures: secondary,
     transaction_settlement: settlement,
@@ -65,5 +68,5 @@ export async function finalizeMemorizeController(input = {}) {
   if (input.persist_diagnostics) await safe('diagnostic_persistence',
     () => input.persist_diagnostics({ exit: recordedExit ?? exit, authority }));
   exit.secondary_finalization_failures = secondary;
-  return { exit, authority, checkpoint, secondary_failures: secondary };
+  return { exit: recordedExit ?? exit, authority, checkpoint, secondary_failures: secondary };
 }

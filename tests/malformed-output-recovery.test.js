@@ -280,6 +280,38 @@ test('minimum-window recovery changes representation to cited JSON before pausin
   assert.deepEqual(audit.events.at(-1).changed, ['structured_json_schema', 'minimum_window_terminal_rescue']);
 });
 
+test('a truncated JSON retry still uses the minimal contract when the window cannot safely split', async () => {
+  for (const atDepthLimit of [false, true]) {
+    const audit = auditHarness();
+    const stages = [];
+    let splits = 0;
+    const result = await recoverMalformedTaggedOutput({
+      response: '{"items":[]}', tier: 'session', parse: parseSessionOutput,
+      originalPrompt: 'numbered source', responseLength: 500,
+      originalAttempt: { attempt_id: 'original' }, beginAttempt: audit.beginAttempt,
+      finishAttempt: audit.finishAttempt, providerCapabilities: { adaptive_protocol: true },
+      splitDepth: atDepthLimit ? MALFORMED_RECOVERY_LIMITS.maximum_split_depth : 0,
+      splitWindow: async ({ reason }) => {
+        splits++;
+        assert.equal(reason, 'truncated_json');
+        assert.deepEqual(partitionMalformedSourceWindow(Array.from({ length: 9 })), []);
+        return { completed: false, reason: 'minimum_malformed_recovery_window_reached' };
+      },
+      generate: async (_prompt, { task }) => {
+        stages.push(task);
+        return stages.length === 1 ? '{"records":[{"content":"unfinished' : validSession;
+      },
+    });
+    assert.equal(splits, atDepthLimit ? 0 : 1);
+    assert.deepEqual(stages, [
+      'session-malformed-structured-json-regeneration',
+      'session-malformed-minimal-record-regeneration',
+    ]);
+    assert.equal(result.stage, 'minimal_record_regeneration');
+    assert.deepEqual(result.records[0].source_message_indices, [0]);
+  }
+});
+
 test('JSON rescue accepts fully valid tagged fallback without weakening strict parsing', async () => {
   const audit = auditHarness();
   const replies = ['bad', validLongterm];
