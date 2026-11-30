@@ -4,23 +4,116 @@ import { assertSerializableDomain, cloneSerializableDomain }
 
 export const PROVIDER_COMPLETION_JOURNAL_SCHEMA_VERSION = 8;
 
+const terminalLedgerStates = new Set(['durably_committed', 'explicit_no_update']);
+const sameSourceRange = (left, right) => left != null && right != null
+  && left.start === right.start && left.end === right.end;
+const receiptProjectionKey = (entry) => JSON.stringify([
+  entry.ledger_transition, entry.manifest_transition, entry.persistence,
+  entry.durable_record_candidate_mappings, entry.source_provenance,
+  entry.logical_completed_at, entry.downstream_cursor, entry.logical_disposition,
+]);
+
+function publishCompletionReceipt(entry, completion, receipt) {
+  const terminal = receipt.checkpoint_eligible === true && terminalLedgerStates.has(receipt.resulting_state);
+  const acknowledgement = {
+    status: 'applied_verified', disposition: receipt.resulting_state,
+    command_id: receipt.command_id, acknowledged_at: receipt.applied_at,
+  };
+  entry.ledger_transition = acknowledgement;
+  if (terminal) {
+    const noUpdate = receipt.resulting_state === 'explicit_no_update';
+    const persistence = completion.persistence_outcome;
+    entry.persistence = { ...entry.persistence, ...clone(persistence),
+      status: noUpdate ? 'not_needed' : persistence.status };
+    entry.durable_record_candidate_mappings = clone(persistence.durable_record_candidate_map);
+    entry.source_provenance = clone(persistence.source_provenance);
+    entry.manifest_transition = { ...acknowledgement, target_obligation_id: receipt.obligation_leaf_id,
+      disposition: noUpdate ? 'explicit_no_update' : 'leaf_covered' };
+    // This attests only to the leaf. The enclosing chunk owns its source offset.
+    entry.logical_completed_at = receipt.applied_at;
+    entry.downstream_cursor = 'fully_terminal';
+    entry.logical_disposition = receipt.resulting_state;
+  }
+  return entry;
+}
+
 /** A journal transition is acknowledged by its exact kernel receipt, not by a caller assertion. */
 export function acknowledgeProviderCompletionLedger(metadata, command, receipt) {
   const entry = metadata?.provider_completion_journal?.entries?.[command.attempt_id];
   const transportFailure = command.transport_status === 'failed';
-  if (!entry || receipt?.command_id !== command.command_id
+  if (!entry || entry.logical_run_id !== command.logical_run_id
+    || entry.root_obligation_id !== command.root_obligation_id
+    || entry.obligation_leaf_id !== command.obligation_leaf_id
+    || entry.source_fingerprint !== command.source_fingerprint
+    || !sameSourceRange(entry.source_range, command.source_range)
+    || receipt?.command_id !== command.command_id
     || receipt.attempt_id !== command.attempt_id
-    || receipt.obligation_leaf_id !== command.obligation_leaf_id
+    || receipt.obligation_leaf_id !== command.obligation_leaf_id || receipt.ignored === true
     || (transportFailure && (receipt.resulting_state !== 'pending_recovery' || receipt.checkpoint_eligible))) {
     throw Object.assign(new Error('Provider journal acknowledgement lacks the exact kernel receipt.'), {
       code: 'SME_PROVIDER_COMPLETION_RECEIPT_INVALID',
     });
   }
-  entry.ledger_transition = {
-    status: 'applied_verified', disposition: receipt.resulting_state,
-    command_id: receipt.command_id, acknowledged_at: receipt.applied_at,
+  return publishCompletionReceipt(entry, command, receipt);
+}
+
+/**
+ * Recover a journal acknowledgement from authoritative kernel evidence, not
+ * from the physical reply label or a diagnostic copy of its candidate list.
+ * Returns null for entries that never went through a kernel command.
+ */
+export function reconcileProviderCompletionReceipt(entry, ledger, obligation) {
+  const kernel = ledger.execution_kernel;
+  const attempt = kernel?.attempts?.[entry.attempt_id];
+  const commandId = attempt?.completion_command_id;
+  if (!commandId) return null;
+  const before = receiptProjectionKey(entry);
+  const leafId = obligation.obligation_id;
+  const exact = entry.command_id === commandId && entry.logical_run_id === ledger.logical_run_id
+    && attempt.logical_run_id === ledger.logical_run_id && attempt.attempt_id === entry.attempt_id
+    && attempt.obligation_leaf_id === leafId && entry.obligation_leaf_id === leafId
+    && attempt.root_obligation_id === entry.root_obligation_id
+    && attempt.source_fingerprint === entry.source_fingerprint
+    && entry.source_fingerprint === obligation.source_fingerprint
+    && sameSourceRange(entry.source_range, obligation.source_range)
+    && sameSourceRange(attempt.source_range, obligation.source_range)
+    && obligation.provider_attempt_lineage?.includes(entry.attempt_id);
+  const reject = (reason) => {
+    entry.ledger_transition = { status: 'rejected', target_obligation_id: leafId,
+      command_id: commandId, rejection_reason: reason };
+    return { verified: false, durable_record_ids: [],
+      mutated: receiptProjectionKey(entry) !== before };
   };
-  return entry;
+  if (!exact) return reject('provider_completion_receipt_scope_mismatch');
+  const receipt = kernel.applied_commands?.[commandId];
+  const terminal = terminalLedgerStates.has(attempt.terminal_disposition);
+  const persistence = attempt.persistence_outcome;
+  const durableIds = persistence?.durable_record_ids ?? [];
+  if (terminal) {
+    if (!obligation.checkpoint_eligible || attempt.terminal_disposition !== obligation.current_state || !persistence) {
+      return reject('provider_completion_receipt_state_mismatch');
+    }
+    if (attempt.terminal_disposition === 'explicit_no_update' ? durableIds.length !== 0
+      : durableIds.length === 0 || durableIds.some((id) => {
+        const candidateId = persistence.durable_record_candidate_map?.[id];
+        return !candidateId || obligation.lifecycle?.durable_record_candidate_map?.[id] !== candidateId;
+      })) return reject('provider_completion_receipt_record_mapping_mismatch');
+  }
+  // Old commands are bounded; their already-published exact acknowledgements
+  // remain durable evidence, but an absent receipt cannot certify a new one.
+  if (!receipt) return entry.ledger_transition?.status === 'applied_verified'
+    && entry.ledger_transition.command_id === commandId
+    && entry.ledger_transition.disposition === attempt.terminal_disposition
+    ? { verified: true, durable_record_ids: durableIds, mutated: false }
+    : reject('provider_completion_receipt_unavailable');
+  if (receipt.ignored || receipt.command_id !== commandId || receipt.attempt_id !== entry.attempt_id
+    || receipt.obligation_leaf_id !== leafId || receipt.resulting_state !== attempt.terminal_disposition) {
+    return reject('provider_completion_receipt_identity_mismatch');
+  }
+  if (receipt.checkpoint_eligible !== terminal) return reject('provider_completion_receipt_state_mismatch');
+  publishCompletionReceipt(entry, attempt, receipt);
+  return { verified: true, durable_record_ids: durableIds,
+    mutated: receiptProjectionKey(entry) !== before };
 }
 
 const terminalSuccess = new Set(['completed', 'completed_no_candidates', 'completed_repartitioned']);
@@ -102,6 +195,8 @@ export function recordProviderCompletion(metadata, attempt, patch = {}) {
   if (!metadata || !attempt?.attempt_id) return null;
   const journal = container(metadata);
   const prior = journal.entries[attempt.attempt_id] ?? {};
+  const terminalReceipt = verifiedNonPendingTransition(prior.ledger_transition)
+    && Boolean(prior.ledger_transition?.command_id) && prior.logical_completed_at != null;
   const entry = {
     schema_version: PROVIDER_COMPLETION_JOURNAL_SCHEMA_VERSION,
     attempt_id: attempt.attempt_id,
@@ -150,13 +245,14 @@ export function recordProviderCompletion(metadata, attempt, patch = {}) {
     validation_accepted_candidate_ids: [...new Set((patch.validation_accepted_candidate_ids
       ?? prior.validation_accepted_candidate_ids ?? []).map(String))],
     persistence: { status: 'not_started', durable_record_ids: [],
-      ...(prior.persistence ?? {}), ...(clone(patch.persistence) ?? {}) },
+      ...(prior.persistence ?? {}), ...(terminalReceipt ? {} : clone(patch.persistence) ?? {}) },
     durable_record_candidate_mappings: clone(
-      patch.durable_record_candidate_mappings
-      ?? patch.persistence?.durable_record_candidate_map
+      (terminalReceipt ? null : patch.durable_record_candidate_mappings
+      ?? patch.persistence?.durable_record_candidate_map)
       ?? prior.durable_record_candidate_mappings ?? {}),
-    source_provenance: clone(patch.source_provenance
-      ?? patch.persistence?.source_provenance ?? prior.source_provenance ?? {}),
+    source_provenance: clone(
+      (terminalReceipt ? null : patch.source_provenance ?? patch.persistence?.source_provenance)
+      ?? prior.source_provenance ?? {}),
     manifest_transition: mergeUnverifiedCallerTransition(
       prior.manifest_transition, patch.manifest_transition),
     ledger_transition: mergeUnverifiedCallerTransition(

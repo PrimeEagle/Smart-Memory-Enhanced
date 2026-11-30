@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.108] - 2026-11-30
+
+- Fixed provider-journal reconciliation incorrectly rejecting acknowledgements for already-committed Long-Term records and Session no-update results. Reconciliation now uses the exact kernel receipt and still rejects missing or contradictory evidence.
+- Later provider observations no longer overwrite a verified terminal persistence disposition.
+- Added integration coverage for checkpointing, reload, export, and repeated reconciliation without resending requests or rewriting records.
+
 ## [0.9.107] - 2026-11-30
 
 - Fixed full Memorize Chat diagnostics after successful completion removes the recovery checkpoint. The export now explicitly reports that Resume is unavailable instead of emitting an undefined recovery field.

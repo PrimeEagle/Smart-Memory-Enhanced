@@ -295,8 +295,8 @@ import {
 } from './shortterm-recovery-utils.js';
 
 const SME_BUILD_IDENTITY = Object.freeze({
-  extension_version: '0.9.107',
-  build_fingerprint: 'sme-v0.9.107-completed-recovery-export-r1',
+  extension_version: '0.9.108',
+  build_fingerprint: 'sme-v0.9.108-provider-journal-receipts-r1',
   recovery_schema_version: SHORTTERM_RECOVERY_SCHEMA_VERSION,
   loaded_module_schema_versions: Object.freeze({
     shortterm_recovery: SHORTTERM_RECOVERY_SCHEMA_VERSION,
@@ -5609,6 +5609,7 @@ export function bindSettingsUI(ctrl) {
       const liveHealthRepairs = reconcileImpossibleLiveHealth(
         catchUpContext.chatMetadata?.[META_KEY], providerAudit);
       if (runningReconciliation.repairs.length || lifecycleJournalRepair.mutations
+        || lifecycleJournalRepair.journal_receipt_mutations
         || providerWindowRepair.mutations
         || authorityProjection.mutations || liveHealthRepairs.length) {
         checkpoint.updated_at = Date.now();

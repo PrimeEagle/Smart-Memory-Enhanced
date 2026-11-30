@@ -1,6 +1,6 @@
 import { acknowledgeJournalTransition, requireAppliedLifecycleResult } from './memorize-lifecycle-coordinator.js';
 import { cloneSerializableDomain } from './serializable-domain.js';
-import { findCurrentRunProviderCompletion } from './provider-completion-journal.js';
+import { findCurrentRunProviderCompletion, reconcileProviderCompletionReceipt } from './provider-completion-journal.js';
 
 /**
  * Authoritative Memorize Chat extraction-obligation lifecycle.
@@ -1078,9 +1078,11 @@ export function reconcileMemorizeLifecycleFromJournal(ledgerValue, input = {}) {
     || entry.logical_run_id === input.logical_run_id);
   const reusedAttemptIds = [];
   const preservedRecordIds = [];
+  let journalReceiptMutations = 0;
   const attempts = input.provider_attempts?.recent_attempts ?? input.provider_attempts ?? [];
   for (const entry of entries) {
-    const obligation = ledger.obligations[entry.child_obligation_id]
+    const obligation = ledger.obligations[entry.obligation_leaf_id]
+      ?? ledger.obligations[entry.child_obligation_id]
       ?? ledger.obligations[entry.root_obligation_id];
     if (!obligation) continue;
     const exactAttempt = exactAttemptForEntry(entry, attempts);
@@ -1142,12 +1144,23 @@ export function reconcileMemorizeLifecycleFromJournal(ledgerValue, input = {}) {
       }
       continue;
     }
-    if (!['completed', 'completed_no_candidates', 'completed_repartitioned']
-      .includes(entry?.terminal_outcome)) continue;
     // Journal entries for a repartition parent describe the superseded
     // physical attempt, not terminal leaf coverage. Parents close only after
     // their registered children aggregate.
     if (obligation.expected_child_obligation_ids?.length) continue;
+    const kernelEvidence = reconcileProviderCompletionReceipt(entry, ledger, obligation);
+    if (kernelEvidence) {
+      if (kernelEvidence.mutated) journalReceiptMutations++;
+      if (kernelEvidence.verified) {
+        reusedAttemptIds.push(entry.attempt_id);
+        preservedRecordIds.push(...kernelEvidence.durable_record_ids);
+      }
+      // A kernel-owned attempt cannot be reinterpreted via observation-only
+      // metadata, even when its exact receipt is missing or contradictory.
+      continue;
+    }
+    if (!['completed', 'completed_no_candidates', 'completed_repartitioned']
+      .includes(entry?.terminal_outcome)) continue;
     if ((!entry.validation?.status || entry.validation.status === 'pending')
       && exactAttempt?.downstream_validation_result
       && ['committed', 'verified_existing'].includes(exactAttempt.persistence_result)
@@ -1309,6 +1322,7 @@ export function reconcileMemorizeLifecycleFromJournal(ledgerValue, input = {}) {
   const after = JSON.stringify(ledger);
   return {
     ledger, mutations: before === after ? 0 : 1,
+    journal_receipt_mutations: journalReceiptMutations,
     parent_aggregation_mutations: aggregation.mutations,
     provider_calls: 0, persistence_calls: 0,
     reused_attempt_ids: normalizeIds(reusedAttemptIds),
