@@ -31,6 +31,7 @@ const transactionUrl = new URL('../catchup-transaction.js', import.meta.url).hre
 const longtermRuntimeUrl = new URL('../multi-owner-longterm-runtime.js', import.meta.url).href;
 const sessionRuntimeUrl = new URL('../session.js', import.meta.url).href;
 const compactionRuntimeUrl = new URL('../compaction.js', import.meta.url).href;
+const scenesRuntimeUrl = new URL('../scenes.js', import.meta.url).href;
 const registryRuntimeUrl = new URL('../graph-migration.js', import.meta.url).href;
 const loggingUrl = new URL('../logging.js', import.meta.url).href;
 const stub = (source) => ({ shortCircuit: true, url: `data:text/javascript,${encodeURIComponent(source)}` });
@@ -115,6 +116,20 @@ test('finalization publishes the settled Resume decision over the provisional ex
 });
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
+    if (context.parentURL === scenesRuntimeUrl) {
+      if (specifier === '../../../../script.js') return stub(
+        'export const setExtensionPrompt = () => {}, extension_prompt_types = {}, extension_prompt_roles = {};');
+      if (specifier === '../../../extensions.js') return stub(
+        'export const extension_settings = {}, getContext = () => globalThis.smeTestExtractionContext;');
+      if (specifier === './generate.js') return stub(
+        'export const generateMemoryExtract = (...args) => globalThis.smeTestSceneProvider(...args);');
+      if (specifier === './embeddings.js') return stub(
+        'export const getEmbeddingBatch = async () => new Map(), cosineSimilarity = () => 0;');
+      if (specifier === './logging.js') return stub('export const smLog = () => {};');
+      if (specifier === './unified-inject.js') return stub('export const invalidateUnifiedCache = () => {};');
+      if (specifier === './prompt-config.js') return stub('export const applyPromptOverride = prompt => prompt, PROMPT_TASKS = {};');
+      if (specifier === './macros.js') return stub('export const MACRO_NAMES = {}, setMacroContent = () => {}, isMacroActive = () => false;');
+    }
     if (context.parentURL === compactionRuntimeUrl) {
       if (specifier === '../../../../script.js') return stub(
         'export const getMaxContextSize = () => 8192, setExtensionPrompt = () => {}, extension_prompt_types = {}, extension_prompt_roles = {};');
@@ -192,8 +207,94 @@ const {
 const { extractAndStoreMultiOwnerMemories } = await import(longtermRuntimeUrl);
 const { extractSessionMemories } = await import(sessionRuntimeUrl);
 const { runCompaction } = await import(compactionRuntimeUrl);
+const { detectSceneBreakAIBatch } = await import(scenesRuntimeUrl);
 const { saveCharacterEntityRegistry, loadCharacterEntityRegistry } = await import(registryRuntimeUrl);
 hooks.deregister();
+
+for (const mode of ['full', 'partial', 'format-repair', 'malformed']) {
+  test(`real scene batch ${mode} persists and reloads as full Memorize Chat diagnostics`, async () => {
+    const candidates = [7, 8].map((candidate_index) => ({ candidate_index,
+      message: `private chat text ${candidate_index}`, previous_message: 'private previous scene text' }));
+    const decision = (id, result) => ({ candidate_id: id, break: result, confidence: 0.8 });
+    // Non-finite numeric and structured provider IDs are invalid decisions,
+    // not serialization failures or a reason to discard valid sibling IDs.
+    const full = '{"decisions":[{"candidate_id":1e500,"break":true},{"candidate_id":{"data":"private malformed ID"},"break":true},'
+      + [decision(7, false), decision(8, true)].map((item) => JSON.stringify(item)).join(',') + ']}';
+    const replies = mode === 'full' ? [full]
+      : mode === 'partial' ? [JSON.stringify({ decisions: [decision(7, false)] }), JSON.stringify([decision(8, true)])]
+        : mode === 'format-repair' ? ['private malformed provider text', full]
+          : ['private malformed provider text', 'still malformed'];
+    const prompts = [];
+    const previousProvider = globalThis.smeTestSceneProvider;
+    const previousSave = globalThis.smeTestSaveChat;
+    globalThis.smeTestSceneProvider = async (prompt) => {
+      prompts.push(prompt);
+      return replies.shift();
+    };
+    const context = { chatId: 'scene-diagnostics', chatMetadata: { [META_KEY]: {} } };
+    let disk;
+    let transaction;
+    globalThis.smeTestSaveChat = async () => {
+      disk = JSON.parse(JSON.stringify(context.chatMetadata[META_KEY]));
+    };
+    try {
+      const result = await detectSceneBreakAIBatch(candidates, { batchSize: 2 });
+      const audit = result.diagnostics;
+      assert.ok(result.decisions instanceof Map);
+      assert.deepEqual([...result.decisions], [[7, false], [8, mode !== 'malformed']]);
+      assert.equal(audit.total_provider_requests, mode === 'full' ? 1 : 2);
+      assert.equal(prompts.length, audit.total_provider_requests);
+      assert.equal(replies.length, 0);
+      const root = audit.batch_attempts.find((attempt) => attempt.attempt_type === 'initial_batch');
+      assert.ok(audit.batch_attempts.every((attempt) => !Object.hasOwn(attempt, 'valid')));
+      if (mode === 'partial') {
+        const child = audit.batch_attempts.find((attempt) => attempt.attempt_type === 'single_candidate_retry');
+        assert.equal(child.parent_attempt_id, root.request_attempt_id);
+        assert.deepEqual(child.candidate_ids_requested, [8]);
+        assert.deepEqual(root.missing_candidate_ids, [8]);
+        assert.equal(root.valid_decision_count, 1);
+        assert.equal(root.candidate_count_recovered, 1);
+        assert.equal(root.attempt_terminal_outcome, 'parsed_partial');
+        assert.equal(root.root_batch_terminal_outcome, 'fully_recovered_by_children');
+      } else if (mode === 'malformed') {
+        assert.equal(root.parse_error_code, 'invalid_json');
+        assert.equal(audit.fallback_boundaries, 2);
+      } else {
+        assert.equal(root.valid_decision_count, 2);
+        assert.equal(root.invalid_decision_count, 2);
+        assert.deepEqual(root.unknown_candidate_ids, [null, null]);
+        if (mode === 'format-repair') {
+          assert.equal(root.original_structural_diagnostics.parser_failure_reason, 'invalid_json');
+          assert.equal(root.terminal_outcome, 'recovered_after_repair_request');
+        }
+      }
+      transaction = beginCatchUpTransaction(context);
+      const publication = await commitMemorizeDiagnostics({
+        status: 'completed', build_identity: { extension_version: 'test-build' },
+        logical_run: { logical_run_id: 'scene-run', source_window: { message_count: 20 },
+          cumulative_committed_count: 20, terminal_status: 'completed', terminal_reason_code: 'finalization_committed' },
+        sceneDetection: audit,
+      }, {
+        stage: (report) => { context.chatMetadata[META_KEY].catch_up_diagnostics = report; },
+        commit: async () => {
+          await saveChatMetadata(context);
+          await commitCatchUpTransaction(transaction);
+        },
+      });
+      assert.equal(publication.commit_error, null);
+      const exported = selectDiagnosticsProjection({ completedRun: disk.catch_up_diagnostics });
+      assert.equal(exported.diagnostic_type, 'memorize_chat_run');
+      assert.equal(exported.status, 'completed');
+      assert.equal(exported.build_identity.extension_version, 'test-build');
+      assert.deepEqual(exported.sceneDetection, audit);
+      assert.doesNotMatch(JSON.stringify(exported), /private chat text|private previous scene text|private malformed/);
+    } finally {
+      if (transaction) rollbackCatchUpTransaction(transaction);
+      globalThis.smeTestSceneProvider = previousProvider;
+      globalThis.smeTestSaveChat = previousSave;
+    }
+  });
+}
 
 for (const rejectHostCommit of [false, true]) {
   test(`diagnostic projection failure survives ${rejectHostCommit ? 'a failed final commit without advertising success' : 'the final commit and download without changing the run outcome'}`, async () => {

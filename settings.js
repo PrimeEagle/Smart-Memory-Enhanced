@@ -294,8 +294,8 @@ import {
 } from './shortterm-recovery-utils.js';
 
 const SME_BUILD_IDENTITY = Object.freeze({
-  extension_version: '0.9.105',
-  build_fingerprint: 'sme-v0.9.105-diagnostics-publication-r1',
+  extension_version: '0.9.106',
+  build_fingerprint: 'sme-v0.9.106-scene-batch-audit-r1',
   recovery_schema_version: SHORTTERM_RECOVERY_SCHEMA_VERSION,
   loaded_module_schema_versions: Object.freeze({
     shortterm_recovery: SHORTTERM_RECOVERY_SCHEMA_VERSION,
@@ -9468,6 +9468,7 @@ export function bindSettingsUI(ctrl) {
       const diagnostics = {
         version: 2,
         created_at: Date.now(),
+        build_identity: SME_BUILD_IDENTITY,
         status: projectedStatus,
         operational_status: projectedStatus,
         current_attempt: {

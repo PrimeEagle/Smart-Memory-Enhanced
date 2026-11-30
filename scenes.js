@@ -61,7 +61,8 @@ import { reportTierTrimStats } from './trim-stats.js';
 import { assertCurrentSceneRecord, createCurrentSceneRecord, selectScenesForInjection, trimSceneArchive } from './scene-archive-utils.js';
 import { deriveSceneContinuitySignals } from './scene-gate-utils.js';
 import { evaluateSceneCandidateAdmission } from './scene-candidate-utils.js';
-import { describePartialProviderOmission, describeTargetedProviderRecovery } from './scene-batch-recovery-utils.js';
+import { describePartialProviderOmission, describeTargetedProviderRecovery,
+  projectSceneBatchParseAudit } from './scene-batch-recovery-utils.js';
 import { isGeneratedRecordApproved, validateGeneratedRecord } from './record-validation.js';
 import { loadCharacterEntityRegistry, recordIdentityReviewCandidate, resolveEntityNames, saveCharacterEntityRegistry } from './graph-migration.js';
 import { buildCanonicalRoster, canonicalizeNarrativeNames, canonicalizeStructuredParticipants, deduplicateIdentityDecisions, findCanonicalParticipantsInText, formatCanonicalRosterForPrompt } from './canonical-entities.js';
@@ -402,7 +403,8 @@ export async function detectSceneBreakAIBatch(candidates, options = {}) {
       attempt.request_completed = true;
       attempt.response_present = Boolean(String(response ?? '').trim());
       if (!attempt.response_present) { attempt.returned_none = true; attempt.parser_failure_reason = 'empty_provider_response'; throw new Error('Empty scene-boundary batch response.'); }
-      let parsed = parseBatch(response, attempt.candidate_ids_requested); Object.assign(attempt, parsed);
+      let parsed = parseBatch(response, attempt.candidate_ids_requested);
+      Object.assign(attempt, projectSceneBatchParseAudit(parsed));
       attempt.original_structural_diagnostics = describeResponseStructure(response, parsed);
       attempt.parser_failure_reason = parsed.ok ? null : (parsed.parse_error_code ?? 'invalid_structured_output');
       attempt.local_normalization_attempts = 1;
@@ -431,7 +433,8 @@ export async function detectSceneBreakAIBatch(candidates, options = {}) {
           repairAttempt.structural_diagnostics = describeResponseStructure(repaired, repairedParsed);
           repairAttempt.parser_failure_reason = repairedParsed.ok ? null : (repairedParsed.parse_error_code ?? 'invalid_structured_output');
           if (repairedParsed.ok) {
-            parsed = repairedParsed; Object.assign(attempt, repairedParsed);
+            parsed = repairedParsed;
+            Object.assign(attempt, projectSceneBatchParseAudit(repairedParsed));
             attempt.format_repair_succeeded = true; attempt.provider_repair_succeeded = true; attempt.repaired_structural_shape = repairedParsed.top_level_shape ?? null; attempt.candidate_count_recovered = repairedParsed.valid_decision_count ?? 0; diagnostics.repair_requests_succeeded++; repairAttempt.terminal_outcome = 'parsed_full';
           } else { diagnostics.repair_failures++; repairAttempt.terminal_outcome = 'malformed'; }
         } catch (error) { diagnostics.repair_failures++; repairAttempt.provider_error = String(error?.message ?? error); repairAttempt.terminal_outcome = 'provider_error'; }

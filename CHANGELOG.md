@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.106] - 2026-11-30
+
+- Fixed full Memorize Chat diagnostics when AI scene detection ran. Scene batch audits now export plain data instead of the runtime decision map, while preserving parse failures, retry evidence, and request counts.
+- Final diagnostics now include the extension build identity, even if export falls back to the compact report.
+- Added integration coverage for saving and reloading full scene diagnostics after normal decoding, targeted retries, format repair, and malformed-response fallback.
+
 ## [0.9.105] - 2026-11-29
 
 - A diagnostics export failure no longer makes a committed Memorize Chat run appear to have failed. The compact export preserves committed coverage, finalization status, and known quality findings.
