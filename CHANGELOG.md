@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.107] - 2026-11-30
+
+- Fixed full Memorize Chat diagnostics after successful completion removes the recovery checkpoint. The export now explicitly reports that Resume is unavailable instead of emitting an undefined recovery field.
+- Historical provider audit entries can no longer make a completed run appear resumable. An active transaction still disables Resume while it owns an incomplete checkpoint.
+- Added integration coverage for committing a completed run, reloading it without a checkpoint, and downloading the full diagnostics.
+
 ## [0.9.106] - 2026-11-30
 
 - Fixed full Memorize Chat diagnostics when AI scene detection ran. Scene batch audits now export plain data instead of the runtime decision map, while preserving parse failures, retry evidence, and request counts.

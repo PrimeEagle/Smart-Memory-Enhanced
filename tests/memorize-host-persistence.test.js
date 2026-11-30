@@ -7,6 +7,7 @@ import { finalizeMemorizeController } from '../memorize-controller-finalizer.js'
 import { selectDiagnosticsProjection, selectRecoveryPresentation, selectRunOutcomePresentation } from '../memorize-projections.js';
 import { commitMemorizeDiagnostics } from '../memorize-diagnostic-publication.js';
 import { createMemorizeDiagnosticsDownload } from '../memorize-diagnostics-download.js';
+import { projectCatchUpRecoveryDiagnostics } from '../catchup-recovery-utils.js';
 import { retainResponseBeforeReceipt } from '../memorize-tier-pipeline.js';
 import { acknowledgeProviderCompletionLedger, recordProviderCompletion, exportProviderCompletionJournal, inspectProviderCompletionConsistency } from '../provider-completion-journal.js';
 import { settleOrphanedProviderAttempts, settleProviderTransportFailure } from '../provider-attempt-audit.js';
@@ -210,6 +211,64 @@ const { runCompaction } = await import(compactionRuntimeUrl);
 const { detectSceneBreakAIBatch } = await import(scenesRuntimeUrl);
 const { saveCharacterEntityRegistry, loadCharacterEntityRegistry } = await import(registryRuntimeUrl);
 hooks.deregister();
+
+test('after completion removes its checkpoint, the reloaded download still contains full diagnostics', async () => {
+  const logicalRun = { logical_run_id: 'completed-recovery-overlay', attempt_count: 1,
+    source_window: { message_count: 422 }, cumulative_committed_count: 422,
+    terminal_status: 'completed', terminal_reason_code: 'finalization_committed' };
+  const context = { chatId: 'completed-recovery-overlay',
+    chatMetadata: { [META_KEY]: { catch_up_checkpoint: { status: 'in_progress',
+      next_source_offset: 422, run_manifest: logicalRun } } } };
+  let disk;
+  let blob;
+  const previousSave = globalThis.smeTestSaveChat;
+  globalThis.smeTestSaveChat = async () => { disk = JSON.parse(JSON.stringify(context.chatMetadata[META_KEY])); };
+  const tx = beginCatchUpTransaction(context);
+  try {
+    delete context.chatMetadata[META_KEY].catch_up_checkpoint;
+    const publication = await commitMemorizeDiagnostics({
+      status: 'completed', logical_run: logicalRun, quality: { final_integrity_status: 'clean' },
+      sceneDetection: { batch_attempts: [{ valid_decision_count: 2 }] },
+    }, {
+      stage: (report) => { context.chatMetadata[META_KEY].catch_up_diagnostics = report; },
+      commit: async () => {
+        await saveChatMetadata(context);
+        await commitCatchUpTransaction(tx);
+      },
+    });
+    assert.equal(publication.commit_error, null);
+    assert.equal(Object.hasOwn(disk, 'catch_up_checkpoint'), false);
+    const metadataBefore = structuredClone(disk);
+    const readReport = () => selectDiagnosticsProjection({ completedRun: disk.catch_up_diagnostics,
+      current: { catch_up_recovery: projectCatchUpRecoveryDiagnostics({
+        metadata: disk, transactionState: getActiveCatchUpTransactionSnapshot(),
+        providerSummary: { operational_pauses: [{ next_resumable_child: 'dispatch_provider_request' }] },
+      }) },
+    });
+    createMemorizeDiagnosticsDownload({ readReport, onUnavailable: () => assert.fail('expected report'),
+      document: { createElement: () => ({ click() {} }) },
+      url: { createObjectURL(value) { blob = value; return 'blob:test'; }, revokeObjectURL() {} },
+    })();
+    const report = JSON.parse(await blob.text());
+    assert.equal(report.diagnostic_type, 'memorize_chat_run');
+    assert.equal(report.diagnostics_degraded, undefined);
+    assert.equal(report.run_status.outcome_status, 'completed_clean');
+    assert.equal(report.run_status.completion_evidence.committed_message_count, 422);
+    assert.equal(report.run_status.completion_evidence.finalization_committed, true);
+    assert.equal(report.catch_up_recovery.authoritative_recovery.state, 'completed');
+    assert.equal(report.catch_up_recovery.reason_code, 'no_checkpoint');
+    assert.equal(report.catch_up_recovery.available, false);
+    assert.equal(report.catch_up_recovery.resumable, false);
+    assert.equal(report.catch_up_recovery.resume_can_make_progress, false);
+    assert.equal(report.catch_up_recovery.provider_call_required_on_resume, false);
+    assert.equal(report.catch_up_recovery.next_eligible_recovery_action, null);
+    assert.deepEqual(report.sceneDetection, publication.report.sceneDetection);
+    assert.deepEqual(disk, metadataBefore);
+  } finally {
+    rollbackCatchUpTransaction(tx);
+    globalThis.smeTestSaveChat = previousSave;
+  }
+});
 
 for (const mode of ['full', 'partial', 'format-repair', 'malformed']) {
   test(`real scene batch ${mode} persists and reloads as full Memorize Chat diagnostics`, async () => {

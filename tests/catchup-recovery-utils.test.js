@@ -9,10 +9,12 @@ import {
   summarizeCatchUpRunManifest,
   summarizeCatchUpCheckpoint,
   reconcileCatchUpRecoverySummary,
+  projectCatchUpRecoveryDiagnostics,
   deriveFinalizationAvailability,
   invalidatePrematureFinalization,
 } from '../catchup-recovery-utils.js';
 import { createMemorizeExecutionAggregate } from '../memorize-execution-kernel.js';
+import { applyMemorizeLifecycleEvent } from '../memorize-obligation-ledger.js';
 
 function mergeFixtureRanges(ranges = []) {
   const sorted = ranges.map((range) => ({ ...range,
@@ -378,7 +380,11 @@ test('total attempt counters remain exact after bounded detail retention', () =>
 });
 
 test('checkpoint diagnostics distinguish missing, resumable, and invalidated recovery states', () => {
-  assert.deepEqual(summarizeCatchUpCheckpoint(null), { available: false, resumable: false, reason_code: 'no_checkpoint' });
+  assert.deepEqual(summarizeCatchUpCheckpoint(null), {
+    available: false, resumable: false, resume_can_make_progress: false, blocked: false,
+    blocked_reason_code: null, next_eligible_recovery_action: null,
+    provider_call_required_on_resume: false, reason_code: 'no_checkpoint',
+  });
   assert.equal(summarizeCatchUpCheckpoint(checkpoint).resumable, true);
   const invalidManifest = ensureCatchUpRunManifest({ run_id: 'run-1' }, {
     message_count: 3, source_start_index: 2, source_end_index: 8,
@@ -395,6 +401,48 @@ test('checkpoint diagnostics distinguish missing, resumable, and invalidated rec
   assert.equal(blocked.blocked, true);
   assert.equal(blocked.unresolved_obligation_count, 0);
   assert.equal(blocked.blocked_reason_code, 'recovery_change_required');
+});
+
+test('historical audit observations cannot create recovery work without a checkpoint', () => {
+  const unavailable = summarizeCatchUpCheckpoint(null);
+  for (const audit of [{ operational_pauses: [{ next_resumable_child: 'dispatch_provider_request' }] },
+    { terminal_unresolved_obligations: [{ root_obligation_id: 'old-obligation',
+      tier: 'session', next_eligible_recovery_action: 'dispatch_provider_request' }] }]) {
+    assert.deepEqual(reconcileCatchUpRecoverySummary(unavailable, audit), unavailable);
+    assert.deepEqual(reconcileCatchUpRecoverySummary(null, audit), unavailable);
+  }
+});
+
+test('the live diagnostics projection disables resume while a transaction owns an otherwise resumable checkpoint', () => {
+  const ledger = createMemorizeExecutionAggregate('live-recovery');
+  const manifest = ensureCatchUpRunManifest({ run_id: 'live-recovery' }, { message_count: 20 });
+  const identity = { logical_run_id: 'live-recovery', obligation_id: 'session-retry',
+    tier: 'session', source_range: { start: 0, end: 19 }, source_fingerprint: 'recovery-source' };
+  assert.equal(applyMemorizeLifecycleEvent(ledger, identity, {
+    type: 'obligation_registered',
+  }).applied, true);
+  assert.equal(applyMemorizeLifecycleEvent(ledger, identity, {
+    type: 'recovery_required', exact_reason_code: 'provider_transport_failure',
+    next_eligible_action: 'dispatch_provider_request',
+  }).applied, true);
+  const metadata = { catch_up_checkpoint: {
+    status: 'awaiting_manual_resume', next_source_offset: 0,
+    run_manifest: { ...manifest, obligation_ledger: ledger },
+  } };
+  const recovery = projectCatchUpRecoveryDiagnostics({ metadata });
+  assert.equal(recovery.available, true);
+  assert.equal(recovery.resumable, true);
+  assert.equal(recovery.resume_can_make_progress, true);
+  assert.equal(recovery.provider_call_required_on_resume, true);
+  const locked = projectCatchUpRecoveryDiagnostics({
+    metadata, transactionState: { state: 'active', transaction_id: 'tx-active' },
+  });
+  assert.equal(locked.available, true);
+  assert.equal(locked.resumable, false);
+  assert.equal(locked.resume_can_make_progress, false);
+  assert.equal(locked.provider_call_required_on_resume, false);
+  assert.equal(locked.transaction_resume_block_reason, 'active_transaction_must_settle');
+  assert.equal(projectCatchUpRecoveryDiagnostics({ metadata }).resumable, true);
 });
 
 test('blocked recovery checkpoints remain durable while updated-build eligibility can reopen resume', () => {

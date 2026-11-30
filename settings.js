@@ -88,6 +88,7 @@ import {
   summarizeCatchUpRunManifest,
   summarizeCatchUpCheckpoint,
   reconcileCatchUpRecoverySummary,
+  projectCatchUpRecoveryDiagnostics,
   deriveFinalizationAvailability,
   invalidatePrematureFinalization,
 } from './catchup-recovery-utils.js';
@@ -294,8 +295,8 @@ import {
 } from './shortterm-recovery-utils.js';
 
 const SME_BUILD_IDENTITY = Object.freeze({
-  extension_version: '0.9.106',
-  build_fingerprint: 'sme-v0.9.106-scene-batch-audit-r1',
+  extension_version: '0.9.107',
+  build_fingerprint: 'sme-v0.9.107-completed-recovery-export-r1',
   recovery_schema_version: SHORTTERM_RECOVERY_SCHEMA_VERSION,
   loaded_module_schema_versions: Object.freeze({
     shortterm_recovery: SHORTTERM_RECOVERY_SCHEMA_VERSION,
@@ -2955,37 +2956,8 @@ export function bindSettingsUI(ctrl) {
       controller_heartbeat: metadata.catch_up_checkpoint?.controller_heartbeat,
     });
     const transactionState = getActiveCatchUpTransactionSnapshot();
-    const recoveryBase = reconcileCatchUpRecoverySummary(
-      summarizeCatchUpCheckpoint(metadata.catch_up_checkpoint), liveProviderSummary,
-    );
-    const recoveryAuthority = deriveMemorizeRecoveryAuthority({
-      checkpoint: metadata.catch_up_checkpoint,
-      ledger: liveLedger,
-      provider_audit: metadata.live_memory_health?.provider_attempt_audit,
-      provider_completion_journal: metadata.provider_completion_journal,
-      controller_heartbeat: metadata.catch_up_checkpoint?.controller_heartbeat,
-      transaction_lifecycle: metadata.catch_up_checkpoint?.transaction_lifecycle,
-      checkpoint_status: metadata.catch_up_checkpoint?.status,
-    });
-    const recovery = {
-      ...recoveryBase,
-      ...(recoveryAuthority.pending_obligation ? {
-        resumable: recoveryAuthority.resume_eligible,
-        resume_can_make_progress: recoveryAuthority.resume_eligible,
-        blocked: !recoveryAuthority.resume_eligible,
-        blocked_reason_code: recoveryAuthority.resume_blockers[0]?.reason_code ?? null,
-        next_eligible_recovery_action: recoveryAuthority.next_executable_action,
-        recovery_stage: recoveryAuthority.exact_recovery_stage,
-        provider_call_required_on_resume: recoveryAuthority.provider_call_permitted,
-      } : {}),
-      ...(transactionState ? { resumable: false, resume_can_make_progress: false } : {}),
-      authoritative_recovery: recoveryAuthority,
-      transaction_state: transactionState,
-      transaction_resume_block_reason: transactionState ? 'active_transaction_must_settle' : null,
-      shortterm_compaction_checkpoint: metadata.shortterm_compaction_checkpoint ? {
-        ...metadata.shortterm_compaction_checkpoint,
-      } : null,
-    };
+    const recovery = projectCatchUpRecoveryDiagnostics({ metadata,
+      providerSummary: liveProviderSummary, transactionState });
     const liveLogicalRun = recovery.logical_run ?? completedRun?.logical_run ?? null;
     const centralMalformedRecovery = buildCentralMalformedRecoverySummary(
       liveProviderSummary ?? completedRun?.provider_attempt_audit,
@@ -2996,16 +2968,11 @@ export function bindSettingsUI(ctrl) {
     if (completedRun) {
       // Keep live, incremental health alongside an existing historical report.
       // This clone makes the export path strictly read-only.
-      const reconciledRecovery = {
-        ...recovery,
-        resumable: transactionState ? false : recovery.resumable,
-        resume_can_make_progress: transactionState ? false : recovery.resume_can_make_progress,
-      };
       return selectDiagnosticsProjection({ completedRun, current: {
         build_identity: SME_BUILD_IDENTITY,
         compaction_request_audit: completedRun.compaction_request_audit
           ? reconcileShortTermSegmentLedger(completedRun.compaction_request_audit) : null,
-        live_memory_health: liveMemoryHealth, catch_up_recovery: reconciledRecovery,
+        live_memory_health: liveMemoryHealth, catch_up_recovery: recovery,
         provider_completion_journal: {
           ...exportProviderCompletionJournal(metadata), reconciliation: currentCompletionConsistency,
         },

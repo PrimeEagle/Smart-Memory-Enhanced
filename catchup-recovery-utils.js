@@ -2,6 +2,7 @@ import { projectMemorizeObligationLedger } from './memorize-obligation-ledger.js
 import { ensureMemorizeExecutionAggregate } from './memorize-execution-kernel.js';
 import { cloneSerializableDomain } from './serializable-domain.js';
 import { createUnresolvedObligationSummary } from './memorize-domain-dtos.js';
+import { deriveMemorizeRecoveryAuthority } from './memorize-recovery-authority.js';
 
 export const CATCH_UP_RUN_MANIFEST_SCHEMA_VERSION = 3;
 
@@ -349,9 +350,20 @@ export function summarizeCatchUpRunManifest(manifest) {
   };
 }
 
+const noCatchUpRecovery = () => ({
+  available: false,
+  resumable: false,
+  resume_can_make_progress: false,
+  blocked: false,
+  blocked_reason_code: null,
+  next_eligible_recovery_action: null,
+  provider_call_required_on_resume: false,
+  reason_code: 'no_checkpoint',
+});
+
 /** Export-safe checkpoint state for recovery UI and diagnostics. */
 export function summarizeCatchUpCheckpoint(checkpoint) {
-  if (!checkpoint || typeof checkpoint !== 'object') return { available: false, resumable: false, reason_code: 'no_checkpoint' };
+  if (!checkpoint || typeof checkpoint !== 'object') return noCatchUpRecovery();
   const normalized = normalizeCatchUpCheckpoint(checkpoint);
   const obligationProjection = projectMemorizeObligationLedger(
     checkpoint.run_manifest?.obligation_ledger);
@@ -462,7 +474,13 @@ export function summarizeCatchUpCheckpoint(checkpoint) {
 
 /** Reconciles checkpoint presentation with the authoritative provider obligations. */
 export function reconcileCatchUpRecoverySummary(checkpointSummary, providerSummary) {
-  const base = { ...(checkpointSummary ?? { available: false, resumable: false }) };
+  // Provider audit history is evidence about responses, not authority to
+  // recreate a recovery checkpoint after it has been removed.
+  if (checkpointSummary?.available !== true) return noCatchUpRecovery();
+  const base = { ...checkpointSummary,
+    resumable: checkpointSummary.resumable === true,
+    resume_can_make_progress: checkpointSummary.resumable === true
+      && (checkpointSummary.resume_can_make_progress ?? checkpointSummary.resumable) === true };
   const authoritativePending = base.exact_pending_obligation ?? null;
   const unresolved = providerSummary?.terminal_unresolved_obligations ?? [];
   const operationalPauses = providerSummary?.operational_pauses ?? [];
@@ -523,6 +541,44 @@ export function reconcileCatchUpRecoverySummary(checkpointSummary, providerSumma
       ? 'all_recovery_stages_exhausted_for_unchanged_inputs' : null,
     safe_progress_preserved: base.authoritative_obligation_ledger?.safely_committed_obligation_count > 0
       || Number(base.safely_committed_offset ?? 0) > 0,
+  };
+}
+
+/** Build the same live recovery overlay for full and compact diagnostics. */
+export function projectCatchUpRecoveryDiagnostics({
+  metadata = {}, providerSummary = null, transactionState = null,
+} = {}) {
+  const checkpoint = metadata.catch_up_checkpoint;
+  const recovery = reconcileCatchUpRecoverySummary(summarizeCatchUpCheckpoint(checkpoint), providerSummary);
+  const authority = deriveMemorizeRecoveryAuthority({
+    checkpoint,
+    ledger: checkpoint?.run_manifest?.obligation_ledger,
+    provider_audit: metadata.live_memory_health?.provider_attempt_audit,
+    provider_completion_journal: metadata.provider_completion_journal,
+    controller_heartbeat: checkpoint?.controller_heartbeat,
+    transaction_lifecycle: checkpoint?.transaction_lifecycle,
+    checkpoint_status: checkpoint?.status,
+  });
+  const hasPendingObligation = recovery.available && Boolean(authority.pending_obligation);
+  const unlocked = transactionState == null;
+  const resumable = unlocked && (hasPendingObligation ? authority.resume_eligible : recovery.resumable);
+  return {
+    ...recovery,
+    ...(hasPendingObligation ? {
+      blocked: !authority.resume_eligible,
+      blocked_reason_code: authority.resume_blockers[0]?.reason_code ?? null,
+      next_eligible_recovery_action: authority.next_executable_action,
+      recovery_stage: authority.exact_recovery_stage,
+    } : {}),
+    resumable,
+    resume_can_make_progress: resumable && (hasPendingObligation || recovery.resume_can_make_progress),
+    provider_call_required_on_resume: resumable
+      && (hasPendingObligation ? authority.provider_call_permitted : recovery.provider_call_required_on_resume === true),
+    authoritative_recovery: authority,
+    transaction_state: transactionState,
+    transaction_resume_block_reason: unlocked ? null : 'active_transaction_must_settle',
+    shortterm_compaction_checkpoint: metadata.shortterm_compaction_checkpoint
+      ? { ...metadata.shortterm_compaction_checkpoint } : null,
   };
 }
 
