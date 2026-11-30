@@ -218,22 +218,24 @@ export function createCompactFailureDiagnostics(current = {}, createdAt = Date.n
   const controllerExit = current.controller_exit ?? ledger.last_controller_exit ?? null;
   const pending = ledger.pending_obligations?.[0]
     ?? recovery.exact_pending_obligation ?? recovery.unresolved_obligations?.[0] ?? null;
-  const attempts = current.provider_attempt_audit?.retained_attempts ?? [];
+  const attempts = plainArray(current.provider_attempt_audit?.retained_attempts).filter(Boolean);
   const attempt = attempts.at(-1) ?? null;
   const journalEntries = plainArray(current.provider_completion_journal?.entries);
-  const transportFailure = journalEntries.findLast((entry) => entry.transport_failure
+  const transportFailure = journalEntries.findLast((entry) => entry?.transport_failure
     && (!pending || entry.child_obligation_id === pending.obligation_id
       || entry.root_obligation_id === pending.obligation_id))?.transport_failure ?? null;
   const rootCode = controllerExit?.code ?? controllerExit?.reason_code ?? recovery.reason_code
     ?? recovery.blocked_reason_code ?? 'incomplete_run';
+  const coreWorkflowCompleted = current.core_workflow_completed === true;
   const invariantViolations = [
-    ...(current.provider_attempt_audit?.reconciliation_violations ?? []),
-    ...(current.provider_completion_journal?.reconciliation?.violations ?? []),
-    ...(ledger.invariant_violations ?? []),
+    ...plainArray(current.provider_attempt_audit?.reconciliation_violations),
+    ...plainArray(current.provider_completion_journal?.reconciliation?.violations),
+    ...plainArray(ledger.invariant_violations),
   ].map((item) => typeof item === 'string' ? { code: item }
     : { code: item?.code ?? item?.invariant_id ?? 'unknown_invariant_violation',
       obligation_id: item?.obligation_id ?? null });
-  const rootError = createDiagnosticError({
+  const rootError = coreWorkflowCompleted ? null
+    : current.root_error ? createDiagnosticError(current.root_error) : createDiagnosticError({
     code: controllerExit?.bounded_message ? rootCode : transportFailure?.code ?? rootCode,
     bounded_message: controllerExit?.bounded_message ?? transportFailure?.bounded_message,
     failure_stage: controllerExit?.failure_stage ?? transportFailure?.failure_stage,
@@ -266,15 +268,22 @@ export function createCompactFailureDiagnostics(current = {}, createdAt = Date.n
       };
     }
   }
-  const coreWorkflowCompleted = current.core_workflow_completed === true;
+  const runStatus = current.run_status ?? null;
   const dto = {
     version: 2,
+    diagnostics_detail: 'compact',
     diagnostic_type: coreWorkflowCompleted
       ? 'diagnostics_projection_failure' : 'incomplete_catchup_recovery',
     created_at: Number.isFinite(Number(createdAt)) ? Number(createdAt) : Date.now(),
-    status: coreWorkflowCompleted ? 'completed' : 'incomplete',
-    operational_status: coreWorkflowCompleted ? 'completed' : 'incomplete',
-    severity: recovery.blocked === true ? 'error' : 'warning',
+    status: runStatus?.lifecycle_status ?? (coreWorkflowCompleted ? 'completed' : 'incomplete'),
+    operational_status: runStatus?.lifecycle_status ?? (coreWorkflowCompleted ? 'completed' : 'incomplete'),
+    severity: runStatus?.severity ?? (recovery.blocked === true ? 'error' : 'warning'),
+    ...(runStatus ? {
+      run_status: runStatus, lifecycle_status: runStatus.lifecycle_status,
+      outcome_status: runStatus.outcome_status, completion_evidence: runStatus.completion_evidence,
+    } : {}),
+    diagnostics_degraded: Boolean(current.diagnostic_observer_failure),
+    diagnostic_observer_failure: current.diagnostic_observer_failure ?? null,
     build_identity: nullable(current.build_identity),
     logical_run_identity: {
       logical_run_id: nullable(recovery.logical_run?.logical_run_id
@@ -325,18 +334,19 @@ export function createCompactFailureDiagnostics(current = {}, createdAt = Date.n
     resume: {
       eligible: !coreWorkflowCompleted
         && recovery.resumable === true && recovery.resume_can_make_progress === true,
-      blocker: nullable(recovery.blocked_reason_code
+      blocker: coreWorkflowCompleted ? null : nullable(recovery.blocked_reason_code
         ?? recovery.transaction_resume_block_reason
         ?? (recovery.resumable === true ? null : recovery.reason_code)),
       next_action: coreWorkflowCompleted ? null
         : nullable(recovery.next_eligible_recovery_action),
-      provider_call_required: recovery.provider_call_required_on_resume === true,
+      provider_call_required: !coreWorkflowCompleted && recovery.provider_call_required_on_resume === true,
     },
     invariant_violations: obligationProjectionFailure
       ? [...invariantViolations, obligationProjectionFailure]
       : invariantViolations,
     omitted_sections: [
-      { section: 'full_run_diagnostics', reason: 'no_completed_run_projection' },
+      { section: 'full_run_diagnostics', reason: current.diagnostic_observer_failure
+        ? 'full_projection_failed' : 'no_completed_run_projection' },
       { section: 'provider_response_bodies', reason: 'privacy_and_failure_export_boundary' },
     ],
   };
@@ -375,7 +385,8 @@ export function createFullDiagnosticsExport(input = {}, createdAt = Date.now()) 
   const controllerExit = report.controller_exit
     ?? report.authoritative_obligation_ledger?.last_controller_exit ?? null;
   const firstError = report.error_details?.[0] ?? null;
-  const rootErrorSource = controllerExit ?? report.root_error ?? firstError;
+  const rootErrorSource = report.root_error
+    ?? (controllerExit?.classification !== 'completed' ? controllerExit : null) ?? firstError;
 
   report.schema_version = 1;
   report.version = 2;

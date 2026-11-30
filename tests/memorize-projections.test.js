@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createMemorizeDiagnosticsDownload } from '../memorize-diagnostics-download.js';
 import { selectMemorizeResumePreflight } from '../memorize-recovery-authority.js';
 import { deriveShortTermMissingPlanResumeEligibility } from '../shortterm-recovery-utils.js';
+import { normalizeRunStatusReport } from '../run-status-utils.js';
 import { selectDiagnosticsProjection, selectRecoveryPresentation, selectRunOutcomePresentation } from '../memorize-projections.js';
 
 test('run outcome projection is pure and deterministic', () => {
@@ -48,6 +49,8 @@ test('source-tier Resume does not require a Short-Term recovery plan', () => {
 
 test('diagnostics projection returns a new read model without mutating sources', () => {
   const completed = { status: 'completed', nested: { value: 1 },
+    logical_run: { source_window: { message_count: 20 }, cumulative_committed_count: 20,
+      terminal_status: 'completed', terminal_reason_code: 'finalization_committed' },
     provider_completion_journal: { entries: [{ attempt_id: 'attempt-1',
       response_text: 'private provider response', parser_result: { status: 'accepted' } }] } };
   const result = selectDiagnosticsProjection({ completedRun: completed, current: { live_memory_health: { status: 'idle' } } });
@@ -79,7 +82,33 @@ test('export projection preserves the original run failure when full publication
   assert.equal(compact.root_error.code, full.root_error.code);
   assert.equal(compact.root_error.failure_stage, 'checkpoint');
   assert.equal(compact.logical_run_identity.logical_run_id, 'run-1');
-  assert.doesNotMatch(JSON.stringify(compact), /private response|broken_section/);
+  assert.equal(compact.diagnostic_observer_failure.serialization_path,
+    '$.full_diagnostics.feature_sections.broken_section.value');
+  assert.equal(Object.hasOwn(compact, 'broken_section'), false);
+  assert.doesNotMatch(JSON.stringify(compact), /private response/);
+});
+
+test('an invalid live diagnostics overlay cannot erase committed execution evidence', () => {
+  const completedRun = {
+    status: 'completed',
+    logical_run: { logical_run_id: 'durable-run', attempt_count: 2,
+      source_window: { message_count: 20 }, cumulative_committed_count: 20,
+      terminal_status: 'completed', terminal_reason_code: 'finalization_committed' },
+    quality: { final_integrity_status: 'needs_attention' },
+  };
+  const result = selectDiagnosticsProjection({ completedRun,
+    current: { catch_up_recovery: { available: false, reason_code: 'no_checkpoint' },
+      health_overlay: { metric: new Date() } }, createdAt: 1 });
+  assert.equal(result.status, 'completed');
+  assert.equal(result.run_status.outcome_status, 'completed_with_errors');
+  assert.equal(result.logical_run_identity.attempt_count, 2);
+  assert.equal(result.committed_coverage.safely_committed_offset, 20);
+  assert.equal(result.root_error, null);
+  assert.equal(result.diagnostic_observer_failure.serialization_path,
+    '$.full_diagnostics.feature_sections.health_overlay.metric');
+  assert.equal(result.diagnostic_observer_failure.serialization_type, 'Date');
+  assert.deepEqual(selectDiagnosticsProjection({ completedRun: JSON.parse(JSON.stringify(result)) }), result);
+  assert.deepEqual(normalizeRunStatusReport(result), result);
 });
 
 test('Export Diagnostics downloads the current compact report and revokes its URL', async () => {
@@ -112,7 +141,9 @@ test('Export Diagnostics downloads the current compact report and revokes its UR
   const parsed = JSON.parse(body);
   assert.equal(parsed.diagnostic_type, 'incomplete_catchup_recovery');
   assert.equal(parsed.root_error.code, 'SME_HOST_SAVE_FAILED');
-  assert.doesNotMatch(body, /private response|broken_section/);
+  assert.equal(parsed.diagnostic_observer_failure.serialization_type, 'number');
+  assert.equal(Object.hasOwn(parsed, 'broken_section'), false);
+  assert.doesNotMatch(body, /private response/);
   link.click = () => { throw new Error('download failure'); };
   assert.throws(download, /download failure/);
   assert.deepEqual(events.at(-1), ['revoke', 'blob:diagnostics']);

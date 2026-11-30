@@ -4,7 +4,9 @@ import { registerHooks } from 'node:module';
 import { META_KEY, MODULE_NAME } from '../constants.js';
 import { runMemorizeStartupReleaseGate } from '../memorize-architecture-gates.js';
 import { finalizeMemorizeController } from '../memorize-controller-finalizer.js';
-import { selectDiagnosticsProjection, selectRecoveryPresentation } from '../memorize-projections.js';
+import { selectDiagnosticsProjection, selectRecoveryPresentation, selectRunOutcomePresentation } from '../memorize-projections.js';
+import { commitMemorizeDiagnostics } from '../memorize-diagnostic-publication.js';
+import { createMemorizeDiagnosticsDownload } from '../memorize-diagnostics-download.js';
 import { retainResponseBeforeReceipt } from '../memorize-tier-pipeline.js';
 import { acknowledgeProviderCompletionLedger, recordProviderCompletion, exportProviderCompletionJournal, inspectProviderCompletionConsistency } from '../provider-completion-journal.js';
 import { settleOrphanedProviderAttempts, settleProviderTransportFailure } from '../provider-attempt-audit.js';
@@ -192,6 +194,86 @@ const { extractSessionMemories } = await import(sessionRuntimeUrl);
 const { runCompaction } = await import(compactionRuntimeUrl);
 const { saveCharacterEntityRegistry, loadCharacterEntityRegistry } = await import(registryRuntimeUrl);
 hooks.deregister();
+
+for (const rejectHostCommit of [false, true]) {
+  test(`diagnostic projection failure survives ${rejectHostCommit ? 'a failed final commit without advertising success' : 'the final commit and download without changing the run outcome'}`, async () => {
+    const checkpoint = { run_id: 'publication-run', next_source_offset: 422, status: 'in_progress' };
+    const context = { chatId: 'publication-chat', groupId: 'publication-group',
+      groups: [{ id: 'publication-group', chat_id: 'publication-chat' }],
+      chatMetadata: { [META_KEY]: { catch_up_checkpoint: checkpoint, committed_marker: true } } };
+    let disk = structuredClone(context.chatMetadata[META_KEY]);
+    let writes = 0;
+    const priorFetch = globalThis.fetch;
+    globalThis.fetch = async (url, request) => {
+      assert.equal(url, '/api/chats/group/save');
+      writes++;
+      if (rejectHostCommit) return { ok: false, status: 500, headers: new Headers() };
+      disk = JSON.parse(request.body).chat[0].chat_metadata[META_KEY];
+      return { ok: true };
+    };
+    const tx = beginCatchUpTransaction(context);
+    let downloaded;
+    try {
+      delete context.chatMetadata[META_KEY].catch_up_checkpoint;
+      const { report, commit_error } = await commitMemorizeDiagnostics({
+        status: 'completed',
+        logical_run: { logical_run_id: 'publication-run', attempt_count: 1,
+          source_window: { message_count: 422 }, cumulative_committed_count: 422,
+          terminal_status: 'completed', terminal_reason_code: 'finalization_committed' },
+        controller_exit: { classification: 'completed', reason_code: 'finalization_committed' },
+        quality: { final_integrity_status: 'clean' },
+        provider_attempt_audit: { recovered_malformed_obligations: 2 },
+        provider_completion_journal: { entries: [{ response_text: 'private generated text' }] },
+        feature_section: { invalid_metric: undefined },
+      }, {
+        stage: (value) => { context.chatMetadata[META_KEY].catch_up_diagnostics = value; },
+        commit: async () => {
+          await saveChatMetadata(context);
+          await commitCatchUpTransaction(tx);
+        },
+        createdAt: 1,
+      });
+      assert.equal(writes, 1);
+      assert.equal(getActiveCatchUpTransactionSnapshot(), null);
+      if (rejectHostCommit) {
+        assert.equal(commit_error.code, 'SME_CHAT_SAVE_HTTP_ERROR');
+        assert.deepEqual(disk.catch_up_checkpoint, checkpoint);
+        assert.deepEqual(context.chatMetadata[META_KEY], disk);
+      } else {
+        assert.equal(commit_error, null);
+        assert.equal(disk.catch_up_checkpoint, undefined);
+        assert.equal(disk.committed_marker, true);
+      }
+      const savedReport = rejectHostCommit ? report : disk.catch_up_diagnostics;
+      const readReport = () => selectDiagnosticsProjection({ completedRun: savedReport,
+        current: { catch_up_recovery: { available: false, reason_code: 'no_checkpoint' } } });
+      const projection = readReport();
+      assert.deepEqual(projection, savedReport);
+      createMemorizeDiagnosticsDownload({ readReport, onUnavailable: () => assert.fail('expected report'),
+        document: { createElement: () => ({ click() {} }) },
+        url: { createObjectURL(blob) { downloaded = blob; return 'blob:test'; }, revokeObjectURL() {} },
+      })();
+      const json = JSON.parse(await downloaded.text());
+      assert.equal(json.diagnostics_detail, 'compact');
+      assert.equal(json.logical_run_identity.logical_run_id, 'publication-run');
+      assert.equal(json.diagnostic_observer_failure.code, 'SME_NON_SERIALIZABLE_DOMAIN_DATA');
+      assert.equal(json.diagnostic_observer_failure.failure_stage, 'full_diagnostics_construction');
+      assert.equal(json.diagnostic_observer_failure.serialization_path,
+        '$.full_diagnostics.feature_sections.feature_section.invalid_metric');
+      assert.equal(json.completion_evidence.committed_message_count, 422);
+      assert.equal(json.completion_evidence.finalization_committed, !rejectHostCommit);
+      assert.equal(json.root_error?.code ?? null, rejectHostCommit ? 'SME_CHAT_SAVE_HTTP_ERROR' : null);
+      assert.equal(json.run_status.outcome_status, rejectHostCommit ? 'failed' : 'completed_recovered_errors');
+      assert.equal(json.run_status.recovered_error_count, 2);
+      assert.equal(json.resume.eligible, false);
+      assert.doesNotMatch(JSON.stringify(json), /private generated text/);
+      assert.match(selectRunOutcomePresentation(projection).detail, /Full diagnostics are unavailable/);
+    } finally {
+      rollbackCatchUpTransaction(tx);
+      globalThis.fetch = priorFetch;
+    }
+  });
+}
 
 for (const boundary of ['checkpoint', 'commit']) {
   test(`non-serializable metadata at ${boundary} never reaches the host save`, async () => {

@@ -367,11 +367,11 @@ test('late catch-up stages isolate non-critical failures and retain diagnostics'
   assert.match(settings, /runNonfatalPresentationTask/);
   assert.match(settings, /final reconciliation error/);
   assert.match(settings, /reconciliationSnapshot/);
-  assert.match(settings, /createFullDiagnosticsExport/);
+  assert.match(settings, /commitMemorizeDiagnostics/);
   assert.match(settings, /observeMemorizeDiagnostics/);
   assert.doesNotMatch(settings, /latestExportDiagnostics\s*=\s*diagnostics\s*;/);
-  assert.match(settings, /final_persistence_error/);
-  assert.match(settings, /fatal_run_error_count/);
+  assert.match(read('memorize-diagnostic-publication.js'), /final_persistence_error/);
+  assert.match(read('memorize-diagnostic-publication.js'), /fatal_run_error_count/);
   assert.match(settings, /normalizeRunStatusReport/);
   assert.match(settings, /scene_detection_candidate_fallbacks/);
   assert.match(settings, /warningsSuppressed/);

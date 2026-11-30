@@ -256,10 +256,11 @@ export function deriveRunStatus(report = {}) {
   const finalizationCommitted = (logical.terminal_status === 'completed'
       && logical.terminal_reason_code === 'finalization_committed')
     || report.completion_evidence?.finalization_committed === true;
-  const integrityStatus = report.quality?.final_integrity_status
+  const observedIntegrity = report.quality?.final_integrity_status
     ?? report.final_integrity_status
     ?? report.finalReconciliation?.integrity_audit?.status
     ?? null;
+  const integrityStatus = typeof observedIntegrity === 'string' ? observedIntegrity : null;
   const automaticMissedMutation = report.manual_idempotence?.post_automatic_manual_dependency_trace?.automatic_missed_mutation === true
     || report.finalReconciliation?.final_state_consistency?.automatic_missed_mutation === true;
   const integrityFailure = integrityStatus !== null && !cleanIntegrity(integrityStatus);
@@ -485,6 +486,9 @@ export function deriveRunPerformanceDiagnostics(report = {}) {
 
 /** Read-only normalization for current canonical reports. */
 export function normalizeRunStatusReport(report = {}) {
+  // Compact publication already classified the execution evidence. Its
+  // omitted diagnostic sections cannot be used to classify the run again.
+  if (report.diagnostics_detail === 'compact' && report.run_status) return { ...report };
   const providerAttemptAudit = report.provider_attempt_audit == null
     ? null : cloneSerializableDomain(report.provider_attempt_audit, {
       path: '$.run_status.provider_attempt_audit', stage: 'run_status_projection',
@@ -503,11 +507,11 @@ export function normalizeRunStatusReport(report = {}) {
     run_status: runStatus,
     error_accounting: errorAccounting,
     performance_diagnostics: deriveRunPerformanceDiagnostics(normalizedInput),
-    quality: report.quality ? {
+    ...(report.quality === undefined ? {} : { quality: report.quality ? {
       ...report.quality,
       status: runStatus.outcome_status,
       completion_quality_status: runStatus.outcome_status,
       operational_status: runStatus.lifecycle_status,
-    } : report.quality,
+    } : report.quality }),
   };
 }

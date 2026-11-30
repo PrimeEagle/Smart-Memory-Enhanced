@@ -2,6 +2,8 @@
 import { createCompactFailureDiagnostics, createFullDiagnosticsExport }
   from './memorize-domain-dtos.js';
 import { observeMemorizeDiagnostics } from './memorize-diagnostic-boundary.js';
+import { deriveRunStatus, normalizeRunStatusReport } from './run-status-utils.js';
+import { assertSerializableDomain } from './serializable-domain.js';
 
 const cloneProjectionValue = (value) => {
   if (Array.isArray(value)) return value.map((item) => cloneProjectionValue(item));
@@ -24,7 +26,9 @@ export function selectRunOutcomePresentation(report, { running = false, formatId
     ? ` ${status.notice_count} safe quality notice${status.notice_count === 1 ? '' : 's'} also remain available in diagnostics.` : '';
   const recoverySuffix = status.recovered_error_count > 0
     ? ` ${status.recovered_error_count} other failed extraction obligation${status.recovered_error_count === 1 ? ' was' : 's were'} recovered.` : '';
-  const detail = status.lifecycle_status === 'completed' && status.unresolved_error_count > 0
+  const diagnosticSuffix = report.diagnostics_detail === 'compact' && report.diagnostic_observer_failure
+    ? ' Full diagnostics are unavailable; the export contains the projection error.' : '';
+  const outcomeDetail = status.lifecycle_status === 'completed' && status.unresolved_error_count > 0
     ? `All ${Number(source ?? committed ?? 0).toLocaleString()} messages were processed and finalization completed, but ${status.unresolved_error_count} memory extraction${status.unresolved_error_count === 1 ? '' : 's'} remain unresolved.${recoverySuffix}${noticeSuffix}`
     : status.lifecycle_status === 'completed' && status.outcome_status === 'completed_recovered_errors'
       ? status.recovered_error_count > 0
@@ -35,6 +39,7 @@ export function selectRunOutcomePresentation(report, { running = false, formatId
         : status.lifecycle_status === 'completed'
           ? `${Number(committed ?? source ?? 0).toLocaleString()} source messages were safely committed and finalization completed.`
           : formatIdentifier(status.recovery_reason_code ?? status.status_reason_codes.join(', '), 'status unavailable');
+  const detail = outcomeDetail + diagnosticSuffix;
   return Object.freeze({
     visible: true,
     class_name,
@@ -142,29 +147,54 @@ export function selectRecoveryPresentation(input = {}) {
       && ['in_progress', 'awaiting_manual_resume'].includes(checkpoint.status) && !running });
 }
 
+/**
+ * One publication path for the final transaction and subsequent export.
+ * Live diagnostic overlays can fail to project without changing the settled
+ * execution facts. A published compact report is already the final read model.
+ */
+export function publishMemorizeDiagnostics(execution, { current = {}, createdAt = Date.now() } = {}) {
+  if (execution.diagnostics_detail === 'compact') return cloneProjectionValue(execution);
+  const report = { ...execution, ...current };
+  const publication = observeMemorizeDiagnostics(() => {
+    // Validate before redaction so a bad feature value retains its exact path
+    // rather than being silently converted into a plain object.
+    const full = createFullDiagnosticsExport(report, createdAt);
+    const normalized = normalizeRunStatusReport(cloneProjectionValue(full));
+    assertSerializableDomain(normalized, {
+      path: '$.full_diagnostics', stage: 'diagnostic_status_publication',
+      operation_type: 'diagnostics_export',
+    });
+    return normalized;
+  }, createdAt);
+  if (publication.ok) return publication.value;
+  const runStatus = deriveRunStatus(execution);
+  return cloneProjectionValue(createCompactFailureDiagnostics({
+    core_workflow_completed: runStatus.lifecycle_status === 'completed',
+    run_status: runStatus,
+    diagnostic_observer_failure: publication.failure,
+    build_identity: execution.build_identity ?? current.build_identity,
+    controller_exit: execution.controller_exit ?? execution.authoritative_obligation_ledger?.last_controller_exit,
+    root_error: execution.root_error ?? (!execution.controller_exit
+      && !execution.authoritative_obligation_ledger?.last_controller_exit ? execution.error_details?.[0] : null),
+    authoritative_obligation_ledger: execution.authoritative_obligation_ledger,
+    provider_attempt_audit: execution.provider_attempt_audit,
+    provider_completion_journal: execution.provider_completion_journal,
+    controller_heartbeat: execution.controller_heartbeat,
+    catch_up_recovery: {
+      ...execution.catch_up_recovery,
+      logical_run: execution.logical_run ?? execution.catch_up_recovery?.logical_run,
+      logical_run_id: execution.logical_run?.logical_run_id ?? execution.run_id
+        ?? execution.catch_up_recovery?.logical_run_id,
+      source_message_count: runStatus.completion_evidence.source_message_count,
+      safely_committed_offset: execution.catch_up_recovery?.safely_committed_offset
+        ?? execution.logical_run?.cumulative_committed_count ?? null,
+    },
+  }, createdAt));
+}
+
 export function selectDiagnosticsProjection(input = {}) {
   const { completedRun = null, current = {}, createdAt = Date.now() } = input;
-  if (completedRun) {
-    const publication = observeMemorizeDiagnostics(() => createFullDiagnosticsExport(
-      cloneProjectionValue({ ...completedRun, ...current }), createdAt), createdAt);
-    if (publication.ok) return publication.value;
-    const status = completedRun.lifecycle_status ?? completedRun.status;
-    return createCompactFailureDiagnostics({
-      core_workflow_completed: status === 'completed',
-      build_identity: current.build_identity ?? completedRun.build_identity,
-      controller_exit: current.controller_exit ?? completedRun.controller_exit
-        ?? completedRun.root_error ?? completedRun.error_details?.[0] ?? null,
-      provider_attempt_audit: current.provider_attempt_audit ?? completedRun.provider_attempt_audit,
-      provider_completion_journal: current.provider_completion_journal ?? completedRun.provider_completion_journal,
-      catch_up_recovery: {
-        ...(current.catch_up_recovery ?? completedRun.catch_up_recovery),
-        logical_run_id: current.catch_up_recovery?.logical_run_id
-          ?? completedRun.logical_run?.logical_run_id
-          ?? completedRun.logical_run_identity?.logical_run_id,
-        reason_code: current.catch_up_recovery?.reason_code ?? publication.failure.code,
-      },
-    }, createdAt);
-  }
+  if (completedRun) return publishMemorizeDiagnostics(completedRun, { current, createdAt });
   if (!current.fresh_start_postcondition_audit && !current.manual_idempotence
     && !current.live_memory_health && !current.catch_up_recovery?.available) return null;
   if (current.catch_up_recovery?.available) {

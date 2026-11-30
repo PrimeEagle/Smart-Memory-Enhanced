@@ -148,6 +148,7 @@ import { commitMemorizeUnitOfWork, markMemorizeRecordsApplied,
   prepareMemorizeUnitOfWork } from './memorize-unit-of-work.js';
 import { projectMemorizeKernelDiagnostics } from './memorize-diagnostic-observer.js';
 import { selectDiagnosticsProjection, selectRecoveryPresentation, selectRunOutcomePresentation } from './memorize-projections.js';
+import { commitMemorizeDiagnostics } from './memorize-diagnostic-publication.js';
 import { createMemorizeDiagnosticsDownload } from './memorize-diagnostics-download.js';
 import {
   updateMemorizeControllerHeartbeat,
@@ -155,9 +156,7 @@ import {
   classifyStaleMemorizeController,
   MEMORIZE_CONTROLLER_HEARTBEAT_SCHEMA_VERSION,
 } from './memorize-controller-heartbeat.js';
-import { createCompactFailureDiagnostics, createFullDiagnosticsExport,
-  createUnresolvedObligationSummary }
-  from './memorize-domain-dtos.js';
+import { createUnresolvedObligationSummary } from './memorize-domain-dtos.js';
 import { resetMemorizeRunMetadata } from './fresh-start-state.js';
 import {
   inspectProviderCompletionConsistency,
@@ -295,8 +294,8 @@ import {
 } from './shortterm-recovery-utils.js';
 
 const SME_BUILD_IDENTITY = Object.freeze({
-  extension_version: '0.9.104',
-  build_fingerprint: 'sme-v0.9.104-shortterm-summary-identity-r1',
+  extension_version: '0.9.105',
+  build_fingerprint: 'sme-v0.9.105-diagnostics-publication-r1',
   recovery_schema_version: SHORTTERM_RECOVERY_SCHEMA_VERSION,
   loaded_module_schema_versions: Object.freeze({
     shortterm_recovery: SHORTTERM_RECOVERY_SCHEMA_VERSION,
@@ -2936,7 +2935,16 @@ export function bindSettingsUI(ctrl) {
   };
   const getExportableDiagnostics = () => {
     const metadata = getContext().chatMetadata?.[META_KEY] ?? {};
-    const completedRun = metadata.catch_up_diagnostics ?? latestExportDiagnostics;
+    const activeRunId = metadata.catch_up_checkpoint?.run_id ?? null;
+    const sessionReportRunId = latestExportDiagnostics?.logical_run_identity?.logical_run_id
+      ?? latestExportDiagnostics?.export_identity?.logical_run_id ?? null;
+    // If the final host save failed, the previous persisted report is not
+    // evidence about the still-active run. Prefer its scoped session report.
+    const completedRun = activeRunId && activeRunId === sessionReportRunId
+      ? latestExportDiagnostics : metadata.catch_up_diagnostics ?? latestExportDiagnostics;
+    if (completedRun?.diagnostics_detail === 'compact') {
+      return selectDiagnosticsProjection({ completedRun });
+    }
     const liveMemoryHealth = metadata.live_memory_health ? exportLiveMemoryHealth(metadata) : null;
     const liveProviderSummary = summarizeProviderAttemptAudit(metadata);
     const liveLedger = metadata.catch_up_checkpoint?.run_manifest?.obligation_ledger ?? null;
@@ -2993,7 +3001,7 @@ export function bindSettingsUI(ctrl) {
         resumable: transactionState ? false : recovery.resumable,
         resume_can_make_progress: transactionState ? false : recovery.resume_can_make_progress,
       };
-      return normalizeRunStatusReport(selectDiagnosticsProjection({ completedRun, current: {
+      return selectDiagnosticsProjection({ completedRun, current: {
         build_identity: SME_BUILD_IDENTITY,
         compaction_request_audit: completedRun.compaction_request_audit
           ? reconcileShortTermSegmentLedger(completedRun.compaction_request_audit) : null,
@@ -3009,7 +3017,7 @@ export function bindSettingsUI(ctrl) {
           : completedRun.targeted_extraction_replay ?? null,
         runtime_context_limits: { ...getRuntimeContextLimitDiagnostics(), ...(metadata.catch_up_checkpoint?.runtime_context_limits ?? {}) },
         page_run_lifecycle: summarizePageRunLifecycle(metadata, completedRun.logical_run?.attempt_count ?? null),
-      } }));
+      } });
     }
     // Fresh Start is itself a consequential, persisted operation. Its
     // postcondition needs to be inspectable before a long historical rebuild,
@@ -10011,58 +10019,23 @@ export function bindSettingsUI(ctrl) {
           stable: false, passes: 0, changed_components: [], check_failed: true,
         };
       }
-      Object.assign(diagnostics, normalizeRunStatusReport(diagnostics));
-      const fullDiagnosticPublication = observeMemorizeDiagnostics(() =>
-        createFullDiagnosticsExport(diagnostics));
-      const finalizedDiagnostics = fullDiagnosticPublication.ok
-        ? fullDiagnosticPublication.value
-        : createCompactFailureDiagnostics({
-          core_workflow_completed: !ctrl.catchUpCancelled && !resumableFinalizationFailure,
-          build_identity: SME_BUILD_IDENTITY,
-          controller_exit: diagnostics.controller_exit
-            ?? diagnostics.authoritative_obligation_ledger?.last_controller_exit ?? null,
-          authoritative_obligation_ledger: diagnostics.authoritative_obligation_ledger,
-          provider_attempt_audit: diagnostics.provider_attempt_audit,
-          provider_completion_journal: diagnostics.provider_completion_journal,
-          controller_heartbeat: diagnostics.controller_heartbeat,
-          catch_up_recovery: {
-            available: true,
-            logical_run: diagnostics.logical_run,
-            logical_run_id: diagnostics.logical_run?.logical_run_id ?? catchUpRunId,
-            resumable: ctrl.catchUpCancelled || resumableFinalizationFailure,
-            resume_can_make_progress: ctrl.catchUpCancelled || resumableFinalizationFailure,
-            reason_code: fullDiagnosticPublication.failure?.code
-              ?? 'SME_DIAGNOSTIC_PROJECTION_FAILED',
-            transaction_state: terminalCheckpoint?.transaction_lifecycle?.state ?? null,
-            safely_committed_offset: terminalCheckpoint?.next_source_offset
-              ?? diagnostics.logical_run?.cumulative_committed_count ?? null,
-            source_message_count: diagnostics.logical_run?.source_window?.message_count ?? null,
-            unresolved_obligations: diagnostics.authoritative_obligation_ledger
-              ?.pending_obligations ?? [],
+      try {
+        if (terminalCheckpoint && terminalCheckpoint.status !== 'completed') {
+          diagnostics.catch_up_recovery = summarizeCatchUpCheckpoint(terminalCheckpoint);
+        }
+        const publication = await commitMemorizeDiagnostics(diagnostics, {
+          stage: (report) => { catchUpContext.chatMetadata[META_KEY].catch_up_diagnostics = report; },
+          commit: () => retryTransientMemoryOperation(() => commitRunTransaction(finalTransaction)),
+          onCommitFailure: (err) => {
+            recordCatchUpError('final persistence error', err, null, true);
+            return { errors: catchUpErrorCount, persistence_failures: runResult.saveFailures,
+              error_details: runResult.errors };
           },
         });
-      catchUpContext.chatMetadata[META_KEY].catch_up_diagnostics = finalizedDiagnostics;
-      latestExportDiagnostics = finalizedDiagnostics;
-      try {
-        await retryTransientMemoryOperation(() => commitRunTransaction(finalTransaction));
-        if (!ctrl.catchUpCancelled && !resumableFinalizationFailure) clearPageRunMarker(localStorage, pageRunScope(catchUpContext), catchUpRunId);
-      } catch (err) {
-        recordCatchUpError('final persistence error', err, null, true);
-        diagnostics.status = 'partial';
-        diagnostics.operational_status = 'partial';
-        diagnostics.errors = catchUpErrorCount;
-        diagnostics.persistence_failures = runResult.saveFailures;
-        diagnostics.error_details = runResult.errors;
-        diagnostics.final_persistence_error = String(err?.message ?? err ?? 'Unknown persistence error').replace(/\s+/g, ' ').slice(0, 300);
-        diagnostics.fatal_run_error_count = Number(diagnostics.fatal_run_error_count ?? 0) + 1;
-        Object.assign(diagnostics, normalizeRunStatusReport(diagnostics));
-        // The transaction rollback removes saved metadata, but this session
-        // copy remains available through Export Diagnostics.
-        const failedDiagnosticPublication = observeMemorizeDiagnostics(() =>
-          createFullDiagnosticsExport(diagnostics));
-        latestExportDiagnostics = failedDiagnosticPublication.ok
-          ? failedDiagnosticPublication.value
-          : finalizedDiagnostics;
+        latestExportDiagnostics = publication.report;
+        if (!publication.commit_error && !ctrl.catchUpCancelled && !resumableFinalizationFailure) {
+          clearPageRunMarker(localStorage, pageRunScope(catchUpContext), catchUpRunId);
+        }
       } finally {
         finalTransaction = null;
       }
@@ -10083,7 +10056,7 @@ export function bindSettingsUI(ctrl) {
           positionClass: 'toast-bottom-right',
         });
       } else {
-        const classified = diagnostics.run_status ?? deriveRunStatus(diagnostics);
+        const classified = latestExportDiagnostics?.run_status ?? deriveRunStatus(diagnostics);
         runResult.status = classified.lifecycle_status;
         const logicalRun = diagnostics.logical_run ?? null;
         const recoveryDetail = logicalRun?.attempt_count > 1

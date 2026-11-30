@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.105] - 2026-11-29
+
+- A diagnostics export failure no longer makes a committed Memorize Chat run appear to have failed. The compact export preserves committed coverage, finalization status, and known quality findings.
+- Compact exports report the projection exception separately from any run failure, including the invalid field path when available, without exporting raw provider responses.
+- Added integration tests for compact diagnostics after a successful final save, a rejected final save, and an invalid live diagnostics overlay.
+
 ## [0.9.104] - 2026-11-29
 
 - Fixed a Short-Term finalization error after source extraction completed. The summary writer now saves the candidate identity from the validated persistence command instead of writing an undefined value into chat metadata.

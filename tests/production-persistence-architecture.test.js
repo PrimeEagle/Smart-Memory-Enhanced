@@ -226,7 +226,8 @@ test('diagnostics, Continuity Check, and injection publish through schema-owned 
   const continuity = read('continuity.js');
   const injection = read('unified-inject.js');
 
-  assert.match(settings, /createFullDiagnosticsExport/);
+  assert.match(settings, /commitMemorizeDiagnostics/);
+  assert.match(read('memorize-diagnostic-publication.js'), /publishMemorizeDiagnostics/);
   assert.match(settings, /observeMemorizeDiagnostics/);
   assert.doesNotMatch(settings, /catch_up_diagnostics\s*=\s*diagnostics\s*;/,
     'settings publishes a mutable diagnostics aggregate before projection validation');
