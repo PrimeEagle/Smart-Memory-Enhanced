@@ -295,8 +295,8 @@ import {
 } from './shortterm-recovery-utils.js';
 
 const SME_BUILD_IDENTITY = Object.freeze({
-  extension_version: '0.9.108',
-  build_fingerprint: 'sme-v0.9.108-provider-journal-receipts-r1',
+  extension_version: '0.9.109',
+  build_fingerprint: 'sme-v0.9.109-journal-persistence-disposition-r1',
   recovery_schema_version: SHORTTERM_RECOVERY_SCHEMA_VERSION,
   loaded_module_schema_versions: Object.freeze({
     shortterm_recovery: SHORTTERM_RECOVERY_SCHEMA_VERSION,

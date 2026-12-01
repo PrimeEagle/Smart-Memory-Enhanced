@@ -122,22 +122,42 @@ const clone = (value) => cloneSerializableDomain(value, {
   stage: 'provider_completion_journal_validation',
 });
 const now = (value) => Number.isFinite(Number(value)) ? Number(value) : Date.now();
+const verifiedTransition = (value) => ['applied_verified', 'idempotent_duplicate_verified',
+  'not_applicable'].includes(value?.status);
+const verifiedNonPendingTransition = (value) => verifiedTransition(value)
+  && !['pending_recovery', 'partial_records_committed'].includes(value.disposition);
+
+// Resolving an attempt's persistence obligation is not the same as proving
+// that records were saved or that the extraction obligation can close.
+function classifyJournalPersistence(entry, physicalOutcome = entry.terminal_outcome) {
+  const status = entry.persistence?.status;
+  const hasRecords = (entry.persistence?.durable_record_ids?.length ?? 0) > 0;
+  if (['committed', 'verified_existing'].includes(status)) return 'write_satisfied';
+  if (['not_needed', 'not_required_validated_no_update'].includes(status) && !hasRecords) {
+    return 'write_satisfied';
+  }
+  if (!hasRecords && ['rejected', 'discarded'].includes(status)) return 'no_write';
+  if (!hasRecords && ['not_required', 'not_applicable'].includes(status)) {
+    const rejected = entry.parser_result?.status === 'rejected' || entry.validation?.status === 'rejected';
+    if (rejected || (physicalOutcome && physicalOutcome !== 'running'
+      && !terminalSuccess.has(physicalOutcome))) return 'no_write';
+  }
+  return 'unsettled';
+}
+
 function deriveCurrentCompletionCursor(entry = {}) {
   if (entry.logical_completed_at != null) return 'fully_terminal';
   if (verifiedTransition(entry.ledger_transition)
     && verifiedTransition(entry.manifest_transition)) return 'canonical_state_applied';
-  if (['committed', 'verified_existing', 'not_needed', 'not_applicable']
-    .includes(entry.persistence?.status)) return 'persistence_committed';
+  const persistence = classifyJournalPersistence(entry);
+  if (persistence === 'write_satisfied') return 'persistence_committed';
+  if (persistence === 'no_write' && entry.terminal_outcome !== 'running') return 'attempt_settled';
   if (['accepted', 'partial', 'rejected', 'validated_no_update']
     .includes(entry.validation?.status)) return 'validation_recorded';
   if (entry.parser_result?.status) return 'parser_recorded';
   if (entry.response_text != null) return 'response_journaled';
   return entry.terminal_outcome === 'running' ? 'attempt_registered' : 'attempt_settled';
 }
-const verifiedTransition = (value) => ['applied_verified', 'idempotent_duplicate_verified',
-  'not_applicable'].includes(value?.status);
-const verifiedNonPendingTransition = (value) => verifiedTransition(value)
-  && !['pending_recovery', 'partial_records_committed'].includes(value.disposition);
 function mergeUnverifiedCallerTransition(priorValue, patchValue) {
   const prior = clone(priorValue) ?? { status: 'pending' };
   if (!patchValue) return prior.status === 'applied' ? {
@@ -277,9 +297,10 @@ export function recordProviderCompletion(metadata, attempt, patch = {}) {
       ?? prior.prepared_effect_plans ?? []),
     replay_count: Number(prior.replay_count ?? 0),
   };
-  if (['committed', 'verified_existing', 'not_needed', 'not_applicable', 'rejected'].includes(entry.persistence.status)
+  if (terminalSuccess.has(entry.terminal_outcome) && classifyJournalPersistence(entry) === 'write_satisfied'
     && verifiedTransition(entry.manifest_transition)
-    && verifiedNonPendingTransition(entry.ledger_transition)) {
+    && verifiedNonPendingTransition(entry.ledger_transition)
+    && entry.ledger_transition.status !== 'not_applicable') {
     entry.completed_at ??= entry.physical_completed_at ?? entry.updated_at;
     entry.logical_completed_at ??= entry.updated_at;
   }
@@ -339,10 +360,14 @@ export function reconcileImpossibleLiveHealth(metadata, providerAudit, at = Date
       && (attempt.owner ?? null) === (event.owner ?? null));
     if (active) continue;
     const terminal = [...completionEntries].reverse().find((entry) =>
-      (entry.live_health_event_id && entry.live_health_event_id === event.event_id)
-      || (entry.tier === event.tier && (entry.owner ?? null) === (event.owner ?? null)
-        && terminalSuccess.has(entry.terminal_outcome)
-        && ['committed', 'verified_existing', 'not_needed'].includes(entry.persistence?.status)));
+      (terminalSuccess.has(entry.terminal_outcome) || entry.logical_completed_at != null)
+      && classifyJournalPersistence(entry) === 'write_satisfied'
+      && verifiedNonPendingTransition(entry.ledger_transition)
+      && entry.ledger_transition.status !== 'not_applicable'
+      && (entry.live_health_event_id ? entry.live_health_event_id === event.event_id
+        : entry.tier === event.tier && (entry.owner ?? null) === (event.owner ?? null)
+          && Number.isInteger(event.source_range?.start)
+          && sameSourceRange(entry.source_range, event.source_range)));
     if (terminal) {
       event.provider_outcome = terminal.terminal_outcome;
       event.parser_outcome = terminal.parser_result?.status ?? event.parser_outcome ?? 'accepted';
@@ -419,17 +444,22 @@ export function inspectProviderCompletionConsistency({ metadata, provider_audit,
   }
   for (const attempt of attempts.filter((item) => item?.terminal_outcome
     && item.terminal_outcome !== 'running')) {
-    const obligation = obligations[attempt.logical_obligation_id]
-      ?? Object.values(obligations).find((item) => item?.obligation_id === attempt.logical_obligation_id);
     const entry = journal.entries[attempt.attempt_id];
+    const leafId = entry?.obligation_leaf_id ?? attempt.child_obligation_id ?? attempt.logical_obligation_id;
+    const obligation = obligations[leafId]
+      ?? Object.values(obligations).find((item) => item?.obligation_id === leafId);
     const matchingChildren = Object.values(obligations).filter((child) =>
       child?.parent_obligation_id === attempt.logical_obligation_id
-      && child.source_fingerprint === attempt.source_fingerprint);
-    if (obligation?.current_state === 'provider_running') recordViolation({
+      && child.source_fingerprint === attempt.source_fingerprint
+      && sameSourceRange(child.source_range, attempt.source_range)
+      && (!attempt.child_obligation_id || child.obligation_id === attempt.child_obligation_id));
+    if (obligation?.current_state === 'provider_running'
+      && obligation.provider_attempt_lineage?.at(-1) === attempt.attempt_id) recordViolation({
       code: 'terminal_attempt_left_obligation_provider_running', attempt_id: attempt.attempt_id,
-      obligation_id: attempt.logical_obligation_id, source_range: attempt.source_range,
+      obligation_id: leafId, source_range: attempt.source_range,
     }, attempt);
-    for (const child of matchingChildren.filter((item) => item.current_state === 'unattempted')) {
+    for (const child of matchingChildren.filter((item) => terminalSuccess.has(attempt.terminal_outcome)
+      && item.current_state === 'unattempted')) {
       recordViolation({ code: 'completed_attempt_has_unattempted_ledger_child',
         attempt_id: attempt.attempt_id, obligation_id: attempt.logical_obligation_id,
         child_obligation_id: child.obligation_id, source_range: child.source_range }, attempt);
@@ -437,8 +467,7 @@ export function inspectProviderCompletionConsistency({ metadata, provider_audit,
     if (!entry) recordViolation({ code: 'terminal_attempt_missing_completion_journal',
       attempt_id: attempt.attempt_id, obligation_id: attempt.logical_obligation_id,
       source_range: attempt.source_range }, attempt);
-    else if (!['committed', 'not_needed', 'verified_existing', 'not_applicable',
-      'discarded', 'rejected'].includes(entry.persistence?.status)) {
+    else if (classifyJournalPersistence(entry, attempt.terminal_outcome) === 'unsettled') {
       recordViolation({ code: 'terminal_attempt_missing_persistence_disposition',
         attempt_id: attempt.attempt_id, obligation_id: attempt.logical_obligation_id,
         persistence_status: entry.persistence?.status ?? null,
@@ -477,7 +506,7 @@ export function inspectProviderCompletionConsistency({ metadata, provider_audit,
 export async function replayProviderCompletion(entry, handlers = {}) {
   if (!entry || !terminalSuccess.has(entry.terminal_outcome)) return { replayed: false, reason: 'not_terminal_success' };
   entry.replay_count = Number(entry.replay_count ?? 0) + 1;
-  if (!['committed', 'verified_existing', 'not_needed'].includes(entry.persistence?.status)) {
+  if (classifyJournalPersistence(entry) !== 'write_satisfied') {
     const persistence = await handlers.persist?.(clone(entry.parser_result?.records ?? []), entry);
     if (!persistence?.verified) return { replayed: false, reason: 'persistence_unverified', entry };
     entry.persistence = { status: persistence.status ?? 'committed',

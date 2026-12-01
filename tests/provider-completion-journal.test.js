@@ -128,6 +128,75 @@ test('journal inspection and export are pure projections', () => {
   assert.deepEqual(incompatible, incompatibleBefore);
 });
 
+test('persistence inspection distinguishes intentional no-write from a missing disposition', () => {
+  const cases = [
+    ['malformed_output', 'not_required', 'rejected', [], true],
+    ['provider_response_malformed', 'not_applicable', 'rejected', [], true],
+    ['provider_failure', 'not_applicable', null, [], true],
+    ['completed', 'not_applicable', 'rejected', [], true],
+    ['completed', 'not_required_validated_no_update', 'accepted', [], true],
+    ['completed', 'not_required', 'accepted', [], false],
+    ['completed', 'prepared', 'accepted', [], false],
+    ['completed', 'pending', 'accepted', [], false],
+    ['malformed_output', 'not_required', 'rejected', ['contradictory-write'], false],
+  ];
+  for (const [terminal_outcome, status, parser, durable_record_ids, expected] of cases) {
+    const metadata = {};
+    const physical = attempt({ terminal_outcome });
+    const entry = recordProviderCompletion(metadata, physical, {
+      parser_result: { status: parser },
+      persistence: { status, durable_record_ids },
+    });
+    entry.ledger_transition = { status: 'applied_verified', disposition: 'pending_recovery' };
+    const before = structuredClone(metadata);
+    const result = inspectProviderCompletionConsistency({ metadata, provider_audit: { recent_attempts: [physical] } });
+    assert.equal(result.consistent, expected, `${terminal_outcome} / ${status}`);
+    assert.deepEqual(metadata, before);
+    if (!expected) assert.equal(result.violations[0].code, 'terminal_attempt_missing_persistence_disposition');
+  }
+});
+
+test('a no-write disposition does not bypass verification of the ledger transition', () => {
+  const metadata = {};
+  const malformed = attempt({ terminal_outcome: 'malformed_output' });
+  const entry = recordProviderCompletion(metadata, malformed, {
+    persistence: { status: 'not_required', durable_record_ids: [] },
+  });
+  const result = inspectProviderCompletionConsistency({ metadata, provider_audit: { recent_attempts: [malformed] } });
+  assert.deepEqual(result.violations.map((item) => item.code),
+    ['terminal_attempt_missing_verified_ledger_acknowledgement']);
+  assert.equal(entry.downstream_cursor, 'attempt_settled');
+  assert.equal(entry.logical_completed_at, null);
+});
+
+test('a validated no-update skips replaying a storage write', async () => {
+  const entry = recordProviderCompletion({}, attempt(), {
+    persistence: { status: 'not_required_validated_no_update', durable_record_ids: [] },
+  });
+  const observed = await replayProviderCompletion(entry, {
+    persist: () => assert.fail('a validated no-update has no write to replay'),
+    applyLedger: () => ({ status: 'applied_verified', disposition: 'explicit_no_update' }),
+    applyManifest: () => ({ status: 'applied_verified', disposition: 'explicit_no_update' }),
+  });
+  assert.equal(observed.replayed, true);
+  assert.equal(entry.ledger_transition.disposition, 'explicit_no_update');
+});
+
+test('a prior terminal attempt does not invalidate a different attempt actively running for the same leaf', () => {
+  const old = attempt({ terminal_outcome: 'malformed_output' });
+  const active = attempt({ attempt_id: 'active-retry', terminal_outcome: 'running', transmission_started: true });
+  const metadata = {};
+  const entry = recordProviderCompletion(metadata, old, { persistence: { status: 'not_required' } });
+  entry.ledger_transition = { status: 'applied_verified', disposition: 'pending_recovery' };
+  const leafId = old.logical_obligation_id;
+  const result = inspectProviderCompletionConsistency({
+    metadata, provider_audit: { recent_attempts: [old, active] },
+    ledger: { obligations: { [leafId]: { obligation_id: leafId,
+      current_state: 'provider_running', provider_attempt_lineage: [old.attempt_id, active.attempt_id] } } },
+  });
+  assert.equal(result.consistent, true);
+});
+
 test('unverified records cannot complete the child', async () => {
   const entry = recordProviderCompletion({}, attempt(), {
     response_text: '[fact] retained', parser_result: { records: [{ id: 'candidate-1' }] },
@@ -213,6 +282,38 @@ test('live health impossible running combination is closed to pending child cove
   const event = metadata.live_memory_health.recent_extraction_events[0];
   assert.equal(event.terminal_health, 'pending_child_coverage');
   assert.equal(event.provider_outcome, 'terminal_response_pending_downstream_reconciliation');
+});
+
+test('live health cannot infer completion from an exact event ID without a settled successful write', () => {
+  for (const [outcome, persistence, disposition, expected] of [
+    ['malformed_output', 'not_required', 'pending_recovery', 'pending_child_coverage'],
+    ['completed', 'pending', 'pending_recovery', 'pending_child_coverage'],
+    ['completed', 'committed', 'pending_recovery', 'pending_child_coverage'],
+    ['completed', 'not_needed', 'explicit_no_update', 'completed'],
+  ]) {
+    const event = { event_id: 'event', tier: 'longterm', owner: 'Lisette Dumont',
+      terminal_health: 'running', response_received: true, persistence: 'not_attempted' };
+    const metadata = { live_memory_health: { recent_extraction_events: [event] } };
+    const physical = attempt({ terminal_outcome: outcome });
+    const entry = recordProviderCompletion(metadata, physical, { live_health_event_id: 'event',
+      persistence: { status: persistence } });
+    entry.ledger_transition = { status: 'applied_verified', disposition };
+    reconcileImpossibleLiveHealth(metadata, { recent_attempts: [physical] }, 2000);
+    assert.equal(event.terminal_health, expected, `${outcome} / ${persistence} / ${disposition}`);
+  }
+});
+
+test('a completed journal entry for a different range cannot close an unlinked health event', () => {
+  const event = { event_id: 'new-window', tier: 'longterm', owner: 'Lisette Dumont',
+    source_range: { start: 230, end: 239 }, terminal_health: 'running', response_received: true };
+  const metadata = { live_memory_health: { recent_extraction_events: [event] } };
+  const physical = attempt();
+  const entry = recordProviderCompletion(metadata, physical, {
+    persistence: { status: 'committed', durable_record_ids: ['record-1'] },
+  });
+  entry.ledger_transition = { status: 'applied_verified', disposition: 'durably_committed' };
+  reconcileImpossibleLiveHealth(metadata, { recent_attempts: [physical] }, 2000);
+  assert.equal(event.terminal_health, 'pending_child_coverage');
 });
 
 test('0-239 post-provider interruption canary resumes 225-229 downstream then runs 230-239', async () => {

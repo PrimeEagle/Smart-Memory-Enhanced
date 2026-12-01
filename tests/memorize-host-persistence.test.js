@@ -615,6 +615,7 @@ for (const boundary of ['checkpoint', 'commit']) {
 }
 
 for (const mode of ['no-update', 'record', 'receipt-failure', 'transport-failure', 'internal-session-retry', 'journal-reconciliation',
+  'malformed-longterm-repartition',
   'response-save-failure', 'response-saved-interruption', 'response-shape-replay',
   'response-shape-citations', 'response-shape-citations-partial',
   'truncated-structured-repartition', 'truncated-settlement-interruption']) {
@@ -626,6 +627,7 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
     : mode === 'response-shape-citations' ? 'Session independently repairs citations for both parts and saves them under the original parser identity'
     : mode === 'response-shape-citations-partial' ? 'Session does not transfer one split part’s repaired citation to its sibling'
     : mode === 'journal-reconciliation' ? 'chunk reconciliation preserves real Long-Term and Session kernel acknowledgements through reload and export'
+    : mode === 'malformed-longterm-repartition' ? 'malformed Long-Term parent needs no write and its committed children remain consistent after reload'
     : `real Long-Term adapter: ${mode}`, async () => {
   const rejectReceipt = mode === 'receipt-failure';
   const rejectTransport = mode === 'transport-failure';
@@ -643,6 +645,7 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
   const repartition = mode === 'truncated-structured-repartition' || interruptedBeforeSplit;
   let interruptSplit = interruptedBeforeSplit;
   const reconcileJournal = mode === 'journal-reconciliation';
+  const malformedLongTerm = mode === 'malformed-longterm-repartition';
   const producesRecord = mode === 'record' || internalRetry || responseBoundary || repartition || reconcileJournal;
   const logical_run_id = 'real-longterm-first-chunk';
   let metadata = { active_catchup_run_id: logical_run_id,
@@ -794,6 +797,13 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
       }),
       provider: async () => {
         calls++;
+        if (malformedLongTerm) {
+          const running = Object.values(saved.ledger.obligations).find((leaf) =>
+            leaf.tier === 'longterm' && leaf.current_state === 'provider_running');
+          const ranges = [[0, 19], [0, 9], [10, 19]];
+          assert.deepEqual([running.source_range.start, running.source_range.end], ranges[calls - 1]);
+          return calls === 1 ? 'malformed multi-owner reply' : didReply;
+        }
         assert.equal(Object.values(saved.ledger.obligations)[0].current_state, 'provider_running');
         assert.equal(saved.live_memory_health.provider_attempt_audit.recent_attempts[0].transmission_started, true);
         if (rejectTransport && calls === 1) throw Object.assign(new Error('private provider body'), { status: 503 });
@@ -860,9 +870,18 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
         failOwnerWrite = false;
         outcome = await runLongterm('owner-replay', 'apply_journaled_provider_completion');
       } else outcome = await run;
-      assert.equal(outcome.kind, producesRecord ? 'complete' : 'complete_no_update');
+      assert.equal(outcome.kind, producesRecord || malformedLongTerm ? 'complete' : 'complete_no_update');
+      if (malformedLongTerm) {
+        const result = reconcileMemorizeLifecycleFromJournal(metadata.ledger, {
+          logical_run_id, journal: metadata.provider_completion_journal,
+          provider_attempts: metadata.live_memory_health.provider_attempt_audit, source_message_count: 20,
+        });
+        assert.equal(result.mutations, 0);
+        assert.equal(result.safe_resume_offset, 20);
+        metadata.ledger = result.ledger;
+      }
       const checkpoint = { run_manifest: { logical_run_id,
-        source_window: { message_count: 20 }, obligation_ledger: saved.ledger } };
+        source_window: { message_count: 20 }, obligation_ledger: malformedLongTerm ? metadata.ledger : saved.ledger } };
       metadata.catch_up_checkpoint = checkpoint;
       const enabled_tiers = producesRecord ? ['longterm', 'session'] : ['longterm'];
       const coverageOptions = { source_message_count: 20, chunk_size: 20, enabled_tiers };
@@ -873,6 +892,38 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
       assert.equal(selectMemorizeSourceTierWork(
         saved.catch_up_checkpoint.run_manifest.obligation_ledger,
         { start: 0, end: 19 }, ['longterm']).longterm.dispatch, false);
+      if (malformedLongTerm) {
+        const reloaded = structuredClone(saved);
+        const parent = exportProviderCompletionJournal(reloaded).entries
+          .find((entry) => entry.terminal_outcome === 'malformed_output');
+        assert.equal(parent.persistence.status, 'not_required');
+        assert.deepEqual(parent.persistence.durable_record_ids, []);
+        assert.equal(parent.ledger_transition.status, 'applied_verified');
+        assert.equal(parent.ledger_transition.disposition, 'pending_recovery');
+        assert.equal(parent.logical_completed_at, null);
+        const inspect = (data, ledger) => inspectProviderCompletionConsistency({
+          metadata: data, ledger, provider_audit: data.live_memory_health.provider_attempt_audit,
+        });
+        assert.equal(inspect(reloaded, reloaded.ledger).consistent, true);
+        const report = selectDiagnosticsProjection({ completedRun: {
+          status: 'completed', logical_run: { logical_run_id, source_window: { message_count: 20 },
+            cumulative_committed_count: 20, terminal_status: 'completed', terminal_reason_code: 'finalization_committed' },
+          provider_completion_journal: { ...exportProviderCompletionJournal(reloaded),
+            reconciliation: inspect(reloaded) },
+        } });
+        assert.equal(report.diagnostic_type, 'memorize_chat_run');
+        assert.equal(report.provider_completion_journal.reconciliation.consistent, true);
+        const missingWrite = structuredClone(reloaded);
+        const child = report.provider_completion_journal.entries
+          .find((entry) => entry.child_obligation_id !== entry.root_obligation_id);
+        const childEntry = missingWrite.provider_completion_journal.entries[child.attempt_id];
+        childEntry.persistence = { status: 'not_required', durable_record_ids: [] };
+        assert.ok(inspect(missingWrite).violations.some((item) => item.attempt_id === child.attempt_id
+          && item.code === 'terminal_attempt_missing_persistence_disposition'));
+        assert.equal(calls, 3);
+        assert.equal(reloaded.saved_records, undefined);
+        return;
+      }
       if (producesRecord) {
         assert.deepEqual(saved.saved_records, [{ id: recordId, content: 'A keeps a blue bicycle.' }]);
         assert.ok(Object.values(saved.provider_completion_journal.entries)[0]
@@ -1056,6 +1107,9 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
           await saveChatMetadata(context);
           await commitCatchUpTransaction(transaction);
           assert.equal(saved.catch_up_checkpoint.next_source_offset, 20);
+          const consistency = inspectProviderCompletionConsistency({ metadata: saved, ledger: saved.ledger,
+            provider_audit: saved.live_memory_health.provider_attempt_audit });
+          assert.equal(consistency.consistent, true, JSON.stringify(consistency.violations));
           assert.equal(saved.sessionMemories.length, 1);
           assert.deepEqual(saved.saved_records.map((record) => record.id), [recordId]);
           assert.equal(calls, 1);

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.109] - 2026-12-01
+
+- The provider journal now distinguishes attempts that required no write from attempts missing a persistence disposition. Recovered malformed parent attempts no longer trigger false consistency warnings; genuinely missing writes or unverified ledger acknowledgements are still flagged.
+- Older terminal attempts no longer make active retries look stuck. Live Memory Health only marks an event complete when the journal verifies successful persistence for the matching event or source range.
+- Added integration coverage for clean journal reconciliation after Long-Term and Session recovery, checkpointing, reload, and export.
+
 ## [0.9.108] - 2026-11-30
 
 - Fixed provider-journal reconciliation incorrectly rejecting acknowledgements for already-committed Long-Term records and Session no-update results. Reconciliation now uses the exact kernel receipt and still rejects missing or contradictory evidence.
