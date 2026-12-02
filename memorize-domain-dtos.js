@@ -334,6 +334,7 @@ export function createCompactFailureDiagnostics(current = {}, createdAt = Date.n
     resume: {
       eligible: !coreWorkflowCompleted
         && recovery.resumable === true && recovery.resume_can_make_progress === true,
+      decision: coreWorkflowCompleted ? null : nullable(recovery.resume_preflight?.decision),
       blocker: coreWorkflowCompleted ? null : nullable(recovery.blocked_reason_code
         ?? recovery.transaction_resume_block_reason
         ?? (recovery.resumable === true ? null : recovery.reason_code)),

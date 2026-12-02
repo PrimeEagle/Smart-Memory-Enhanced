@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.110] - 2026-12-02
+
+- Fixed a disabled **Resume Incomplete Run** button when a valid Memorize Chat checkpoint had no pending extraction obligation, including before the first chunk was committed.
+- Resume now follows the authorized action: source traversal and ordinary finalization no longer require a Short-Term recovery plan. Plan-driven recovery still validates its saved evidence.
+- The Resume button, handler, and diagnostics now agree on availability. Both full and compact diagnostics explain real blockers instead of advertising an action that cannot run.
+- Added integration coverage for saved checkpoints, reload, first-chunk selection, interrupted finalization, active transactions, and stale provider history.
+
 ## [0.9.109] - 2026-12-01
 
 - The provider journal now distinguishes attempts that required no write from attempts missing a persistence disposition. Recovered malformed parent attempts no longer trigger false consistency warnings; genuinely missing writes or unverified ledger acknowledgements are still flagged.

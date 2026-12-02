@@ -2006,7 +2006,8 @@ test('Memorize Chat exposes blocked recovery and central malformed-recovery diag
   assert.doesNotMatch(settings, /change_provider_configuration_or_install_updated_build/);
   assert.match(settings, /stop_blocked/);
   assert.match(settings, /reconcileProviderRecoveryWindowsFromLedger/);
-  assert.match(settings, /item\.configuration_signature === currentConfigurationSignature\(item\.tier\)/);
+  assert.match(settings, /resumeEligibility: checkpointRecovery\.resume_preflight/);
+  assert.doesNotMatch(settings, /next_eligible_recovery_action: 'changed_configuration_retry'/);
   assert.doesNotMatch(settings, /rawCheckpoint\.recovery_blocked|checkpoint\.recovery_blocked/);
   assert.match(read('memorize-domain-dtos.js'),
     /configuration_signature: nullable\(item\.configuration_signature\)/);

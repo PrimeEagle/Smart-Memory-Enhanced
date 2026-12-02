@@ -88,7 +88,7 @@ import {
   summarizeCatchUpRunManifest,
   summarizeCatchUpCheckpoint,
   reconcileCatchUpRecoverySummary,
-  projectCatchUpRecoveryDiagnostics,
+  projectCatchUpRecoveryDiagnostics, evaluateCatchUpResumePreflight,
   deriveFinalizationAvailability,
   invalidatePrematureFinalization,
 } from './catchup-recovery-utils.js';
@@ -122,7 +122,7 @@ import {
   saveChatMetadata,
 } from './catchup-transaction.js';
 import { finalizeMemorizeController } from './memorize-controller-finalizer.js';
-import { deriveMemorizeRecoveryAuthority, selectMemorizeResumePreflight } from './memorize-recovery-authority.js';
+import { deriveMemorizeRecoveryAuthority } from './memorize-recovery-authority.js';
 import { deriveMemorizeResumeProgress, snapshotMemorizeResumeProgress }
   from './memorize-resume-progress.js';
 import {
@@ -295,8 +295,8 @@ import {
 } from './shortterm-recovery-utils.js';
 
 const SME_BUILD_IDENTITY = Object.freeze({
-  extension_version: '0.9.109',
-  build_fingerprint: 'sme-v0.9.109-journal-persistence-disposition-r1',
+  extension_version: '0.9.110',
+  build_fingerprint: 'sme-v0.9.110-action-based-resume-r1',
   recovery_schema_version: SHORTTERM_RECOVERY_SCHEMA_VERSION,
   loaded_module_schema_versions: Object.freeze({
     shortterm_recovery: SHORTTERM_RECOVERY_SCHEMA_VERSION,
@@ -2240,18 +2240,8 @@ export function bindSettingsUI(ctrl) {
   };
 
   const evaluateResumePreflight = (checkpoint, context = getContext()) => {
-    const metadata = context.chatMetadata?.[META_KEY];
-    const authority = deriveMemorizeRecoveryAuthority({
-      checkpoint,
-      ledger: checkpoint.run_manifest?.obligation_ledger,
-      provider_audit: metadata?.live_memory_health?.provider_attempt_audit,
-      provider_completion_journal: metadata?.provider_completion_journal,
-      controller_heartbeat: checkpoint.controller_heartbeat,
-      transaction_lifecycle: checkpoint.transaction_lifecycle,
-      checkpoint_status: checkpoint.status,
-    });
-    return { authority, eligibility: selectMemorizeResumePreflight(authority,
-      () => evaluateShortTermResumeEligibility(checkpoint, context)) };
+    return evaluateCatchUpResumePreflight(checkpoint, context.chatMetadata?.[META_KEY],
+      () => evaluateShortTermResumeEligibility(checkpoint, context));
   };
 
   const refreshCatchUpRecoveryUI = ({ autoResume = false } = {}) => {
@@ -2293,6 +2283,10 @@ export function bindSettingsUI(ctrl) {
             exact_reason_code: 'stale_controller_no_active_operation', settled_at: Date.now(),
           };
         }
+        const interruptedPhase = rawCheckpoint.controller_heartbeat?.phase ?? 'source_extraction';
+        closeMemorizeControllerHeartbeat(rawCheckpoint, null, {
+          classification: 'stale_controller_reconciled', reason_code: 'stale_controller_no_active_operation',
+        });
         const staleAuthority = deriveMemorizeRecoveryAuthority({
           checkpoint: rawCheckpoint,
           ledger: rawCheckpoint.run_manifest.obligation_ledger,
@@ -2317,7 +2311,7 @@ export function bindSettingsUI(ctrl) {
           logical_run_id: rawCheckpoint.run_manifest.logical_run_id ?? rawCheckpoint.run_id,
           attempt_number: rawCheckpoint.controller_heartbeat?.attempt_number ?? null,
           page_instance_id: rawCheckpoint.controller_heartbeat?.page_instance_id ?? null,
-          phase: rawCheckpoint.controller_heartbeat?.phase ?? 'source_extraction',
+          phase: interruptedPhase,
           active_transaction_id: transactionId, active_transaction_state: 'stale_controller_reconciled',
           classification: 'stale_controller_reconciled', reason_code: 'stale_controller_no_active_operation',
           resumable: staleResumeEligibility.eligible,
@@ -2348,60 +2342,21 @@ export function bindSettingsUI(ctrl) {
       else $status.hide().empty();
       return;
     }
-    let checkpointRecovery = reconcileCatchUpRecoverySummary(
-      summarizeCatchUpCheckpoint(checkpoint),
-      summarizeProviderAttemptAudit(getContext().chatMetadata?.[META_KEY]),
-    );
+    const context = getContext();
+    const metadata = context.chatMetadata?.[META_KEY];
+    const activeTransaction = getActiveCatchUpTransactionSnapshot();
+    const checkpointRecovery = projectCatchUpRecoveryDiagnostics({
+      metadata, providerSummary: summarizeProviderAttemptAudit(metadata), transactionState: activeTransaction,
+      evaluateShortTerm: () => evaluateShortTermResumeEligibility(checkpoint, context),
+    });
     if (rawCheckpoint?.status === 'blocked_recovery_change_required'
-      && checkpointRecovery.resumable && !checkpointRecovery.blocked) {
+      && checkpointRecovery.resumable) {
       rawCheckpoint.status = 'awaiting_manual_resume';
       checkpoint.status = 'awaiting_manual_resume';
       rawCheckpoint.updated_at = Date.now();
-      checkpointRecovery = { ...checkpointRecovery, status: 'awaiting_manual_resume' };
-      saveChatMetadata(getContext()).catch((error) => console.warn(
-        `[${MODULE_NAME}] Could not persist updated-build recovery eligibility:`, error));
+      saveChatMetadata(context).catch((error) => console.warn(
+        `[${MODULE_NAME}] Could not persist restored recovery eligibility:`, error));
     }
-    if (checkpointRecovery.blocked) {
-      const blockedObligations = checkpointRecovery.blocked_obligations ?? [];
-      const currentConfigurationSignature = (tier) => providerConfigurationSignature({
-        connection_profile_id: extension_settings[MODULE_NAME]?.connection_profile_id ?? null,
-        model: extension_settings[MODULE_NAME]?.openai_compat_model ?? extension_settings[MODULE_NAME]?.ollama_model ?? null,
-        source: extension_settings[MODULE_NAME]?.source ?? memory_sources.main,
-        response_length: tier === 'session'
-          ? extension_settings[MODULE_NAME]?.session_response_length ?? 500
-          : extension_settings[MODULE_NAME]?.longterm_response_length || 600,
-        context_length: extension_settings[MODULE_NAME]?.context_length ?? null,
-      });
-      const signaturesAreComparable = blockedObligations.length > 0
-        && blockedObligations.every((item) => item.configuration_signature);
-      const sameBlockedConfiguration = blockedObligations.some((item) =>
-        item.configuration_signature === currentConfigurationSignature(item.tier));
-      if (signaturesAreComparable && !sameBlockedConfiguration) {
-        // The terminal signature is scoped to the exact provider setup. A
-        // material configuration change makes one new bounded attempt useful,
-        // while preserving every safely committed sibling and source range.
-        checkpointRecovery = {
-          ...checkpointRecovery, blocked: false, resumable: true,
-          resume_can_make_progress: true, blocked_reason_code: null,
-          next_eligible_recovery_action: 'changed_configuration_retry',
-          reason_code: 'provider_configuration_changed',
-        };
-        saveChatMetadata(getContext()).catch((error) => console.warn(`[${MODULE_NAME}] Could not persist recovery unblock after provider configuration change:`, error));
-      }
-    }
-    if (checkpointRecovery.blocked) {
-      const presentation = selectRecoveryPresentation({
-        checkpoint, recovery: checkpointRecovery, formatIdentifier: formatDiagnosticIdentifier,
-      });
-      $resume.prop('disabled', presentation.disabled);
-      setResumeLabel(presentation.label, presentation.title);
-      $status.text(presentation.status_text).show();
-      return;
-    }
-    const manifest = summarizeCatchUpRunManifest(checkpoint.run_manifest ?? null);
-    const { authority, eligibility: resumeEligibility } = evaluateResumePreflight(checkpoint);
-    checkpointRecovery = { ...checkpointRecovery, authoritative_recovery: authority };
-    const activeTransaction = getActiveCatchUpTransactionSnapshot();
     const transactionLocked = Boolean(activeTransaction);
     const running = Boolean(ctrl.extractionRunning || ctrl.compactionRunning || transactionLocked);
     if (!running && checkpoint.status === 'in_progress' && pageRunScope()) {
@@ -2426,7 +2381,8 @@ export function bindSettingsUI(ctrl) {
       updateLiveMemoryHealthUI();
     }
     const presentation = selectRecoveryPresentation({
-      checkpoint, recovery: checkpointRecovery, manifest, resumeEligibility,
+      checkpoint, recovery: checkpointRecovery, manifest: checkpointRecovery.logical_run ?? {},
+      resumeEligibility: checkpointRecovery.resume_preflight,
       running, transaction: activeTransaction, formatIdentifier: formatDiagnosticIdentifier,
     });
     $resume.prop('disabled', presentation.disabled);
@@ -2957,7 +2913,8 @@ export function bindSettingsUI(ctrl) {
     });
     const transactionState = getActiveCatchUpTransactionSnapshot();
     const recovery = projectCatchUpRecoveryDiagnostics({ metadata,
-      providerSummary: liveProviderSummary, transactionState });
+      providerSummary: liveProviderSummary, transactionState,
+      evaluateShortTerm: () => evaluateShortTermResumeEligibility(metadata.catch_up_checkpoint) });
     const liveLogicalRun = recovery.logical_run ?? completedRun?.logical_run ?? null;
     const centralMalformedRecovery = buildCentralMalformedRecoverySummary(
       liveProviderSummary ?? completedRun?.provider_attempt_audit,
@@ -9990,7 +9947,10 @@ export function bindSettingsUI(ctrl) {
       }
       try {
         if (terminalCheckpoint && terminalCheckpoint.status !== 'completed') {
-          diagnostics.catch_up_recovery = summarizeCatchUpCheckpoint(terminalCheckpoint);
+          diagnostics.catch_up_recovery = projectCatchUpRecoveryDiagnostics({
+            metadata: { ...catchUpContext.chatMetadata[META_KEY], catch_up_checkpoint: terminalCheckpoint },
+            evaluateShortTerm: () => evaluateShortTermResumeEligibility(terminalCheckpoint, catchUpContext),
+          });
         }
         const publication = await commitMemorizeDiagnostics(diagnostics, {
           stage: (report) => { catchUpContext.chatMetadata[META_KEY].catch_up_diagnostics = report; },

@@ -243,8 +243,9 @@ export function deriveRunErrorAccounting(report = {}) {
 export function deriveRunStatus(report = {}) {
   const logical = report.logical_run ?? {};
   const recovery = report.catch_up_recovery ?? report.recovery ?? {};
-  const recoveryBlocked = recovery.blocked === true
-    || ['blocked', 'recovery_change_required'].includes(recovery.reason_code);
+  const recoveryBlocked = recovery.blocked
+    ?? ['blocked', 'recovery_change_required'].includes(recovery.reason_code);
+  const resumeUnavailable = recovery.available === true && recovery.resumable === false;
   const accounting = report.error_accounting ?? deriveRunErrorAccounting(report);
   const sourceCount = number(logical.source_window?.message_count
     ?? report.completion_evidence?.source_message_count);
@@ -280,7 +281,7 @@ export function deriveRunStatus(report = {}) {
   } else if (!recoveryBlocked
     && (recovery.resumable === true || recovery.available === true)) {
     lifecycleStatus = 'incomplete';
-    statusReasonCodes.push('durable_resume_available');
+    statusReasonCodes.push(resumeUnavailable ? 'durable_resume_unavailable' : 'durable_resume_available');
   } else if (recoveryBlocked || recovery.available === true || reportedLifecycleStatus === 'blocked') {
     lifecycleStatus = 'blocked';
     statusReasonCodes.push('durable_recovery_blocker');
@@ -316,8 +317,10 @@ export function deriveRunStatus(report = {}) {
       label = 'Completed'; statusReasonCodes.push('no_terminal_quality_debt');
     }
   } else if (lifecycleStatus === 'incomplete') {
-    outcomeStatus = 'incomplete_resumable'; severity = 'warning'; icon = 'circle-pause';
-    label = recovery.resume_mode === 'local_reconciliation_only'
+    outcomeStatus = resumeUnavailable ? 'incomplete_resume_unavailable' : 'incomplete_resumable';
+    severity = 'warning'; icon = 'circle-pause';
+    label = resumeUnavailable ? 'Incomplete — Resume unavailable'
+      : recovery.resume_mode === 'local_reconciliation_only'
       ? 'Incomplete — local reconciliation required'
       : operationalPauseCount > 0
       ? 'Incomplete — recovery budget reached; Resume available'
@@ -348,7 +351,8 @@ export function deriveRunStatus(report = {}) {
     physical_failure_observation_count: physicalFailureObservationCount,
     notice_count: displayedNoticeCount,
     attention_required: automaticMissedMutation || unresolvedCount > 0 || integrityFailure,
-    recovery_reason_code: recovery.reason_code ?? null,
+    recovery_reason_code: recovery.blocked_reason_code ?? recovery.transaction_resume_block_reason
+      ?? recovery.reason_code ?? null,
     status_reason_codes: [...new Set(statusReasonCodes)],
     completion_evidence: {
       source_message_count: sourceCount || null,

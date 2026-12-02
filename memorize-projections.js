@@ -57,9 +57,10 @@ export function selectRunOutcomePresentation(report, { running = false, formatId
 export function selectRecoveryPresentation(input = {}) {
   const {
     checkpoint, rawSummary, recovery, manifest = {}, resumeEligibility = {},
-    running = false, transaction = null, formatIdentifier = String,
+    running: runtimeRunning = false, transaction = null, formatIdentifier = String,
   } = input;
   const authority = recovery?.authoritative_recovery ?? null;
+  const running = runtimeRunning || authority?.state === 'actively_running';
   if (!checkpoint) {
     const reason = rawSummary?.reason_code
       ? ` Reason: ${formatIdentifier(rawSummary.reason_code, 'unknown reason')}.` : '';
@@ -98,7 +99,7 @@ export function selectRecoveryPresentation(input = {}) {
       authority.resume_blockers?.[0]?.reason_code, 'no executable recovery action')}. Safely completed work remains preserved.`,
     auto_resume_eligible: false,
   });
-  if (recovery?.blocked) {
+  if (recovery?.blocked && !authority) {
     const blocked = recovery.blocked_obligations ?? [];
     const affected = blocked.map((item) => `${item.tier}${item.owner ? `/${item.owner}` : ''} ${item.source_range?.start ?? '?'}–${item.source_range?.end ?? '?'}`).join(', ');
     const unresolved = Number(recovery.unresolved_obligation_count ?? blocked.length);
@@ -125,7 +126,7 @@ export function selectRecoveryPresentation(input = {}) {
     : recovery?.exact_pending_obligation
       ? ` Pending ${recovery.exact_pending_obligation.tier === 'session' ? 'Session' : 'Long-Term'} obligation ${recovery.exact_pending_obligation.source_range?.start ?? '?'}–${recovery.exact_pending_obligation.source_range?.end ?? '?'}: ${formatIdentifier(recovery.exact_pending_obligation.exact_reason_code, 'pending recovery')}. Next action: ${formatIdentifier(recovery.exact_pending_obligation.next_eligible_action, 'resume exact obligation')}.` : '';
   const transactionLocked = Boolean(transaction);
-  const disabled = running || operatorActionRequired;
+  const disabled = running || transactionLocked || operatorActionRequired;
   const label = running ? 'Resumed Automatically'
     : reconstructing ? 'Resume From Safe Boundary' : 'Resume Incomplete Run';
   const title = running
@@ -134,17 +135,22 @@ export function selectRecoveryPresentation(input = {}) {
     : operatorActionRequired ? `Resume is blocked: ${formatIdentifier(resumeEligibility.reason, 'recovery change required')}.`
       : reconstructing ? 'Rebuild the missing successor plan from the safely committed Short-Term boundary without repeating the prior segment.'
         : 'Resume the last incomplete Memorize Chat run from its last safely committed chunk.';
-  const authorityText = authority?.state === 'awaiting_safe_resume'
+  const resumeScope = authority?.next_executable_action === 'continue_source_traversal'
+    ? 'Resume continues source traversal from the contiguous checkpoint.'
+    : authority?.next_executable_action === 'continue_finalization'
+      ? 'Resume continues unfinished finalization without repeating committed phases.'
+      : 'Resume continues the exact active obligation without restarting at the contiguous checkpoint.';
+  const authorityText = authority?.state === 'awaiting_safe_resume' && !operatorActionRequired
     ? ` Safe Resume is authorized for ${formatIdentifier(authority.next_executable_action, 'the exact pending obligation')}; no completed sibling obligation will be repeated.` : '';
   const status_text = running
     ? transactionLocked ? `Resume temporarily unavailable: an in-memory transaction lock remains for ${transaction.owner?.phase ?? 'unknown phase'}. Starting Resume will first audit and roll back that stale lock; no committed work will be discarded.`
       : `Resumed automatically — processing continues; ${progressText}${attemptText} (${rangeText}). Later safe work remains preserved while mandatory backlog recovery blocks finalization.${finalizationText}${providerText}`
-    : operatorActionRequired ? `Short-Term finalization cannot ordinarily resume (${formatIdentifier(resumeEligibility.decision, 'blocked')}: ${formatIdentifier(resumeEligibility.reason, 'recovery change required')}). Completed extraction and phase checkpoints remain preserved.`
+    : operatorActionRequired ? `Resume is blocked (${formatIdentifier(resumeEligibility.decision, 'blocked')}: ${formatIdentifier(resumeEligibility.reason, 'recovery change required')}). Safely completed work remains preserved.`
       : reconstructing ? `Short-Term progress is safely committed. Resume will reconstruct the missing successor plan at the committed boundary without regenerating the prior segment.${finalizationText}`
-        : `Incomplete Memorize Chat run available: ${progressText}${attemptText} (${rangeText}). Later safe work remains preserved; Resume continues the exact active obligation without restarting at the contiguous checkpoint.${authorityText}${finalizationText}${providerText}`;
+        : `Incomplete Memorize Chat run available: ${progressText}${attemptText} (${rangeText}). Later safe work remains preserved. ${resumeScope}${authorityText}${finalizationText}${providerText}`;
   return Object.freeze({ visible: true, disabled, label, title, status_text,
-    auto_resume_eligible: !operatorActionRequired
-      && ['in_progress', 'awaiting_manual_resume'].includes(checkpoint.status) && !running });
+    auto_resume_eligible: !disabled
+      && ['in_progress', 'awaiting_manual_resume'].includes(checkpoint.status) });
 }
 
 /**

@@ -7,14 +7,18 @@ import { finalizeMemorizeController } from '../memorize-controller-finalizer.js'
 import { selectDiagnosticsProjection, selectRecoveryPresentation, selectRunOutcomePresentation } from '../memorize-projections.js';
 import { commitMemorizeDiagnostics } from '../memorize-diagnostic-publication.js';
 import { createMemorizeDiagnosticsDownload } from '../memorize-diagnostics-download.js';
-import { projectCatchUpRecoveryDiagnostics } from '../catchup-recovery-utils.js';
+import { ensureCatchUpRunManifest, evaluateCatchUpResumePreflight, projectCatchUpRecoveryDiagnostics,
+  validateCatchUpResumeSource } from '../catchup-recovery-utils.js';
+import { deriveShortTermMissingPlanResumeEligibility } from '../shortterm-recovery-utils.js';
+import { deriveRunStatus } from '../run-status-utils.js';
 import { retainResponseBeforeReceipt } from '../memorize-tier-pipeline.js';
 import { acknowledgeProviderCompletionLedger, recordProviderCompletion, exportProviderCompletionJournal, inspectProviderCompletionConsistency } from '../provider-completion-journal.js';
 import { settleOrphanedProviderAttempts, settleProviderTransportFailure } from '../provider-attempt-audit.js';
 import { aggregateMemorizeObligationParents, applyMemorizeLifecycleEvent, createMemorizeObligationLedger,
   recordMemorizeControllerExit,
   reconcileMemorizeLifecycleFromJournal, reconcileMemorizeRunningObligations } from '../memorize-obligation-ledger.js';
-import { selectMemorizeSourceTierWork, stageMemorizeSourceCheckpoint } from '../memorize-authority-model.js';
+import { rebuildMemorizeManifestProjection, selectMemorizeSourceTierWork,
+  stageMemorizeSourceCheckpoint } from '../memorize-authority-model.js';
 import { createMemorizeExecutionContext } from '../memorize-execution-context.js';
 import { createRuntimeEffectExecutor } from '../runtime-effect-executor.js';
 import { createLongtermOwnerEffectExecutor, createLongtermOwnerPersistencePlan } from '../longterm-owner-persistence.js';
@@ -97,8 +101,10 @@ test('finalization publishes the settled Resume decision over the provisional ex
     assert.equal(saved.authority.resume_eligible, !blocked);
     const presentation = selectRecoveryPresentation({ checkpoint,
       manifest: checkpoint.run_manifest, recovery: { authoritative_recovery: saved.authority },
-      resumeEligibility: selectMemorizeResumePreflight(saved.authority,
-        () => assert.fail('exact Session recovery must bypass finalization preflight')),
+      resumeEligibility: selectMemorizeResumePreflight(saved.authority, {
+        finalization: { shortterm_failure_state: {} },
+        evaluateShortTerm: () => assert.fail('exact Session recovery must bypass finalization preflight'),
+      }),
     });
     assert.equal(presentation.disabled, blocked);
     assert.equal(presentation.label, blocked ? 'Recovery Change Required' : 'Resume Incomplete Run');
@@ -211,6 +217,122 @@ const { runCompaction } = await import(compactionRuntimeUrl);
 const { detectSceneBreakAIBatch } = await import(scenesRuntimeUrl);
 const { saveCharacterEntityRegistry, loadCharacterEntityRegistry } = await import(registryRuntimeUrl);
 hooks.deregister();
+
+test('saved Resume checkpoints agree across handler preflight, panel, and diagnostics', async () => {
+  const messages = Array.from({ length: 738 }, (_, __sme_original_index) => ({ __sme_original_index }));
+  const logical_run_id = 'resume-without-source-obligation';
+  const missingPlan = 'shortterm_recovery_plan_missing';
+  const source = 'continue_source_traversal';
+  const finalize = 'continue_finalization';
+  const failed = { phase_dispositions: { shortterm_extraction: { disposition: 'failed' } } };
+  const started = { active_phase: 'shortterm_extraction' };
+  const completed = { ...failed, completed_phases: { shortterm_extraction: { completed_at: 1 } } };
+  const marker = { committed_boundary: 700, committed_summary_hash: 'saved-summary' };
+  const reconstruct = 'reconstruct_successor_from_committed_boundary';
+  const cases = [
+    { offset: 0, action: source, staleAudit: true },
+    { offset: 20, finalization: failed, action: source },
+    { offset: 738, finalization: { active_phase: 'arc_extraction' }, action: finalize },
+    { offset: 738, finalization: started, action: finalize },
+    { offset: 738, finalization: completed, action: finalize },
+    { offset: 738, finalization: failed, blocker: missingPlan, validatePlan: true },
+    { offset: 738, finalization: { ...failed, shortterm_post_commit_recovery_marker: marker },
+      action: finalize, decision: reconstruct, validatePlan: true },
+    { offset: 0, blocker: 'resume_no_progress_same_action', noProgress: true },
+    { offset: 20, action: source, locked: true },
+  ];
+  const oldSave = globalThis.smeTestSaveChat;
+  try {
+    for (const entry of cases) {
+      const manifest = ensureCatchUpRunManifest({ run_id: logical_run_id }, {
+        message_count: messages.length, source_end_index: messages.length - 1,
+      });
+      const ledger = manifest.obligation_ledger;
+      const checkpoint = { run_id: logical_run_id, status: 'awaiting_manual_resume',
+        next_source_offset: entry.offset, controller_heartbeat: { terminal: true },
+        finalization: entry.finalization ?? {},
+        run_manifest: manifest };
+      if (entry.noProgress) {
+        const snapshot = snapshotMemorizeResumeProgress({ checkpoint, ledger });
+        checkpoint.resume_progress = deriveMemorizeResumeProgress(snapshot, snapshot);
+      }
+      const context = { chatId: logical_run_id, chatMetadata: { [META_KEY]: {} } };
+      let disk;
+      globalThis.smeTestSaveChat = async () => { disk = JSON.stringify(context.chatMetadata[META_KEY]); };
+      const transaction = beginCatchUpTransaction(context);
+      try {
+        context.chatMetadata[META_KEY].catch_up_checkpoint = checkpoint;
+        await saveChatMetadata(context);
+        await commitCatchUpTransaction(transaction);
+      } finally {
+        rollbackCatchUpTransaction(transaction);
+      }
+      const metadata = JSON.parse(disk);
+      const saved = metadata.catch_up_checkpoint;
+      let validated = 0;
+      const evaluateShortTerm = () => {
+        validated++;
+        return deriveShortTermMissingPlanResumeEligibility({ checkpointStatus: saved.status,
+          phaseDisposition: saved.finalization.phase_dispositions?.shortterm_extraction,
+          postCommitMarker: saved.finalization.shortterm_post_commit_recovery_marker });
+      };
+      const { authority, eligibility } = evaluateCatchUpResumePreflight(saved, metadata, evaluateShortTerm);
+      const transactionState = entry.locked ? { transaction_id: 'active' } : null;
+      const providerSummary = entry.staleAudit ? {
+        terminal_unresolved_obligations: [{ obligation_id: 'historical', tier: 'session',
+          source_range: { start: 0, end: 19 }, recovery_blocked: true }],
+      } : null;
+      const recovery = projectCatchUpRecoveryDiagnostics({
+        metadata, evaluateShortTerm, transactionState, providerSummary,
+      });
+      const panel = selectRecoveryPresentation({ checkpoint: saved, recovery,
+        manifest: saved.run_manifest, resumeEligibility: eligibility, transaction: transactionState,
+        running: entry.locked === true });
+      assert.equal(authority.pending_obligation, null);
+      assert.equal(validated, entry.validatePlan ? 2 : 0);
+      assert.equal(eligibility.next_eligible_action, entry.action ?? null);
+      assert.equal(eligibility.eligible, Boolean(entry.action));
+      const ready = Boolean(entry.action) && !entry.locked;
+      assert.equal(panel.disabled, !ready);
+      assert.equal(panel.auto_resume_eligible, ready);
+      assert.equal(recovery.resumable, ready);
+      assert.equal(recovery.next_eligible_recovery_action, ready ? entry.action : null);
+      assert.equal(recovery.blocked_reason_code, entry.blocker ?? null);
+      if (entry.decision) {
+        assert.equal(eligibility.decision, entry.decision);
+        assert.equal(panel.label, 'Resume From Safe Boundary');
+      }
+      const compact = selectDiagnosticsProjection({ current: { catch_up_recovery: recovery } });
+      assert.equal(compact.resume.eligible, ready);
+      assert.equal(compact.resume.next_action, ready ? entry.action : null);
+      assert.equal(compact.resume.blocker, entry.locked ? 'active_transaction_must_settle' : entry.blocker ?? null);
+      assert.equal(compact.resume.decision, eligibility.decision);
+      const full = selectDiagnosticsProjection({
+        completedRun: { status: 'incomplete', logical_run: recovery.logical_run },
+        current: { catch_up_recovery: recovery },
+      });
+      assert.deepEqual(full.catch_up_recovery.resume_preflight, recovery.resume_preflight);
+      const status = deriveRunStatus({ catch_up_recovery: recovery });
+      assert.equal(status.outcome_status, entry.blocker ? 'blocked' : ready
+        ? 'incomplete_resumable' : 'incomplete_resume_unavailable');
+      if (entry.staleAudit) assert.equal(status.recovery_reason_code, 'source_traversal_incomplete');
+      if (entry.action === source && ready) {
+        assert.match(panel.status_text, /Resume continues source traversal/);
+        assert.deepEqual(validateCatchUpResumeSource(saved, [...messages, { __sme_original_index: 738 }]),
+          { valid: true, source_message_count: 738, resume_offset: entry.offset });
+        assert.equal(validateCatchUpResumeSource(saved, messages.slice(1)).valid, false);
+        if (entry.offset === 0) {
+          const { selection } = rebuildMemorizeManifestProjection(saved.run_manifest);
+          assert.equal(selection.action, eligibility.next_eligible_action);
+          assert.equal(selection.source_range.start_offset, 0);
+          assert.equal(selection.source_range.end_offset, 19);
+        }
+      }
+    }
+  } finally {
+    globalThis.smeTestSaveChat = oldSave;
+  }
+});
 
 test('after completion removes its checkpoint, the reloaded download still contains full diagnostics', async () => {
   const logicalRun = { logical_run_id: 'completed-recovery-overlay', attempt_count: 1,
@@ -472,8 +594,8 @@ test('Short-Term production compaction commits serializable summary identity and
     name: 'Narrator', mes: `fixture-marker-${index} ${'filler sentence. '.repeat(95)}`,
   }));
   const checkpoint = { next_source_offset: messages.length, status: 'awaiting_manual_resume',
-    run_manifest: { logical_run_id, source_window: { message_count: messages.length },
-      obligation_ledger: createMemorizeExecutionAggregate(logical_run_id) } };
+    finalization: { active_phase: 'shortterm_extraction' },
+    run_manifest: ensureCatchUpRunManifest({ run_id: logical_run_id }, { message_count: messages.length }) };
   let context = { chatId: 'shortterm-finalization', chat: messages,
     chatMetadata: { [META_KEY]: { catch_up_checkpoint: checkpoint,
       sessionMemories: [{ id: 'existing-session', type: 'detail', content: 'Already committed.',
@@ -523,6 +645,10 @@ test('Short-Term production compaction commits serializable summary identity and
     rollbackCatchUpTransaction(tx);
     context = { ...context, chatMetadata: { [META_KEY]: structuredClone(disk) } };
     globalThis.smeTestExtractionContext = context;
+    const restored = context.chatMetadata[META_KEY].catch_up_checkpoint;
+    const { eligibility } = evaluateCatchUpResumePreflight(restored, context.chatMetadata[META_KEY],
+      () => assert.fail('ordinary Short-Term compaction resumes from the committed summary, not a recovery plan'));
+    assert.equal(eligibility.next_eligible_action, 'continue_finalization');
     tx = begin();
     assert.ok(await run());
     await commitCatchUpTransaction(tx);

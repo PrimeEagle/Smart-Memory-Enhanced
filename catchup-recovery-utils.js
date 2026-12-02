@@ -2,7 +2,7 @@ import { projectMemorizeObligationLedger } from './memorize-obligation-ledger.js
 import { ensureMemorizeExecutionAggregate } from './memorize-execution-kernel.js';
 import { cloneSerializableDomain } from './serializable-domain.js';
 import { createUnresolvedObligationSummary } from './memorize-domain-dtos.js';
-import { deriveMemorizeRecoveryAuthority } from './memorize-recovery-authority.js';
+import { deriveMemorizeRecoveryAuthority, selectMemorizeResumePreflight } from './memorize-recovery-authority.js';
 
 export const CATCH_UP_RUN_MANIFEST_SCHEMA_VERSION = 3;
 
@@ -544,12 +544,8 @@ export function reconcileCatchUpRecoverySummary(checkpointSummary, providerSumma
   };
 }
 
-/** Build the same live recovery overlay for full and compact diagnostics. */
-export function projectCatchUpRecoveryDiagnostics({
-  metadata = {}, providerSummary = null, transactionState = null,
-} = {}) {
-  const checkpoint = metadata.catch_up_checkpoint;
-  const recovery = reconcileCatchUpRecoverySummary(summarizeCatchUpCheckpoint(checkpoint), providerSummary);
+/** Shared by the button, the Resume handler, and live diagnostics. */
+export function evaluateCatchUpResumePreflight(checkpoint, metadata = {}, evaluateShortTerm) {
   const authority = deriveMemorizeRecoveryAuthority({
     checkpoint,
     ledger: checkpoint?.run_manifest?.obligation_ledger,
@@ -559,21 +555,42 @@ export function projectCatchUpRecoveryDiagnostics({
     transaction_lifecycle: checkpoint?.transaction_lifecycle,
     checkpoint_status: checkpoint?.status,
   });
-  const hasPendingObligation = recovery.available && Boolean(authority.pending_obligation);
+  const eligibility = checkpoint && !normalizeCatchUpCheckpoint(checkpoint)
+    ? { eligible: false, decision: 'blocked',
+      reason: authority.resume_blockers[0]?.reason_code ?? 'missing_or_invalid_checkpoint',
+      next_eligible_action: null }
+    : selectMemorizeResumePreflight(authority, { finalization: checkpoint?.finalization, evaluateShortTerm });
+  return { authority, eligibility };
+}
+
+/** Build the same live recovery overlay for full and compact diagnostics. */
+export function projectCatchUpRecoveryDiagnostics({
+  metadata = {}, providerSummary = null, transactionState = null, evaluateShortTerm,
+} = {}) {
+  const checkpoint = metadata.catch_up_checkpoint;
+  const recovery = reconcileCatchUpRecoverySummary(summarizeCatchUpCheckpoint(checkpoint), providerSummary);
+  const { authority, eligibility } = evaluateCatchUpResumePreflight(checkpoint, metadata, evaluateShortTerm);
   const unlocked = transactionState == null;
-  const resumable = unlocked && (hasPendingObligation ? authority.resume_eligible : recovery.resumable);
+  const resumable = unlocked && eligibility.eligible;
+  const blocked = recovery.available && !eligibility.eligible
+    && !['actively_running', 'recoverable_after_automatic_repair', 'completed'].includes(authority.state);
+  const reason = eligibility.next_eligible_action === 'continue_source_traversal'
+    ? 'source_traversal_incomplete'
+    : eligibility.next_eligible_action === 'continue_finalization'
+      ? checkpoint.run_manifest?.terminal_reason_code ?? 'finalization_incomplete'
+      : authority.pending_obligation?.exact_reason_code ?? recovery.reason_code;
   return {
     ...recovery,
-    ...(hasPendingObligation ? {
-      blocked: !authority.resume_eligible,
-      blocked_reason_code: authority.resume_blockers[0]?.reason_code ?? null,
-      next_eligible_recovery_action: authority.next_executable_action,
-      recovery_stage: authority.exact_recovery_stage,
-    } : {}),
+    blocked,
+    blocked_reason_code: blocked ? eligibility.reason : null,
+    reason_code: reason ?? null,
+    next_eligible_recovery_action: resumable ? eligibility.next_eligible_action : null,
+    recovery_stage: authority.exact_recovery_stage ?? recovery.recovery_stage ?? null,
     resumable,
-    resume_can_make_progress: resumable && (hasPendingObligation || recovery.resume_can_make_progress),
-    provider_call_required_on_resume: resumable
-      && (hasPendingObligation ? authority.provider_call_permitted : recovery.provider_call_required_on_resume === true),
+    resume_can_make_progress: resumable,
+    provider_call_required_on_resume: resumable && Boolean(authority.pending_obligation)
+      && authority.provider_call_permitted,
+    resume_preflight: { eligible: eligibility.eligible, decision: eligibility.decision, reason: eligibility.reason },
     authoritative_recovery: authority,
     transaction_state: transactionState,
     transaction_resume_block_reason: unlocked ? null : 'active_transaction_must_settle',

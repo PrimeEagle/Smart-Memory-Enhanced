@@ -31,8 +31,9 @@ test('source-tier Resume does not require a Short-Term recovery plan', () => {
     pending_obligation: { tier: 'longterm', exact_reason_code: 'provider_transport_failure' },
     resume_eligible: true, next_executable_action: 'dispatch_provider_request', resume_blockers: [],
   };
-  const resumeEligibility = selectMemorizeResumePreflight(authority,
-    () => assert.fail('must not validate Short-Term while source work is pending'));
+  const finalization = { shortterm_failure_state: {} };
+  const resumeEligibility = selectMemorizeResumePreflight(authority, { finalization,
+    evaluateShortTerm: () => assert.fail('must not validate Short-Term while source work is pending') });
   assert.equal(resumeEligibility.eligible, true);
   assert.equal(resumeEligibility.decision, 'dispatch_provider_request');
   const presentation = selectRecoveryPresentation({ checkpoint, resumeEligibility,
@@ -41,10 +42,11 @@ test('source-tier Resume does not require a Short-Term recovery plan', () => {
   assert.match(presentation.status_text, /contiguous checkpoint 0\/9434/);
   const blocked = selectMemorizeResumePreflight({
     ...authority, resume_eligible: false, resume_blockers: [{ reason_code: 'resume_no_progress_same_action' }],
-  }, () => assert.fail('must not override the authority blocker'));
+  }, { finalization, evaluateShortTerm: () => assert.fail('must not override the authority blocker') });
   assert.equal(blocked.eligible, false);
   assert.equal(blocked.reason, 'resume_no_progress_same_action');
-  assert.equal(selectMemorizeResumePreflight(null, missingPlan).reason, 'shortterm_recovery_plan_missing');
+  const noAction = selectMemorizeResumePreflight(null, { finalization, evaluateShortTerm: missingPlan });
+  assert.equal(noAction.reason, 'no_executable_recovery_action');
 });
 
 test('diagnostics projection returns a new read model without mutating sources', () => {

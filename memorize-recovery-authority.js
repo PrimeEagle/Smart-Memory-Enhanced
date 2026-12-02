@@ -7,15 +7,37 @@ import { resumeNoProgressBlockIsCurrent, snapshotMemorizeResumeProgress }
 import { projectMemorizeKernelStatus } from './memorize-execution-kernel.js';
 import { hasSessionActionHandler } from './session-action-controller.js';
 
-/** Exact pending work takes precedence over unrelated finalization checks. */
-export function selectMemorizeResumePreflight(authority, evaluateFinalization) {
-  if (!authority?.pending_obligation) return evaluateFinalization();
+/** Only unfinished, plan-driven Short-Term work needs the specialized preflight. */
+function requiresShortTermRecovery(finalization) {
+  const disposition = finalization?.phase_dispositions?.shortterm_extraction;
+  if (finalization?.completed_phases?.shortterm_extraction?.completed_at
+    || (disposition?.disposition === 'explicitly_skipped' && disposition.allowed_policy === true)) return false;
+  // The active phase marker alone is saved before any work starts. Ordinary
+  // compaction can resume from its summary checkpoint without a recovery plan.
+  return Boolean(finalization?.shortterm_recovery_plan
+    || finalization?.shortterm_post_commit_recovery_marker
+    || finalization?.shortterm_failure_state || disposition?.disposition === 'failed');
+}
+
+export function selectMemorizeResumePreflight(authority, {
+  finalization, evaluateShortTerm,
+} = {}) {
+  const action = authority?.next_executable_action ?? null;
+  if (authority?.resume_eligible !== true || !action) return {
+    eligible: false, decision: 'blocked',
+    reason: authority?.resume_blockers?.[0]?.reason_code ?? 'no_executable_recovery_action',
+    next_eligible_action: null,
+  };
+  if (action === 'continue_finalization' && requiresShortTermRecovery(finalization)) {
+    const eligibility = evaluateShortTerm?.() ?? {
+      eligible: false, decision: 'blocked', reason: 'shortterm_recovery_validation_required',
+    };
+    return { ...eligibility, next_eligible_action: eligibility.eligible ? action : null };
+  }
   return {
-    eligible: authority.resume_eligible,
-    decision: authority.resume_eligible ? authority.next_executable_action : 'blocked',
-    reason: authority.resume_eligible ? 'exact_recovery_action_available'
-      : authority.resume_blockers[0]?.reason_code,
-    next_eligible_action: authority.next_executable_action,
+    eligible: true, decision: action,
+    reason: authority.pending_obligation ? 'exact_recovery_action_available' : action,
+    next_eligible_action: action,
   };
 }
 
@@ -118,19 +140,21 @@ export function deriveMemorizeRecoveryAuthority(input = {}) {
   if (missingSessionHandler) {
     blockers.push({ reason_code: 'canonical_action_has_no_handler', evidence: { action: exactAction, tier: 'session' } });
   }
-  const eligible = blockers.length === 0 && Boolean(exactAction)
+  const status = input.checkpoint_status ?? checkpoint?.status;
+  const terminalFailure = ['terminal_failure', 'failed'].includes(status);
+  const eligible = !liveController && status !== 'completed' && !terminalFailure
+    && blockers.length === 0 && Boolean(exactAction)
     && (sourceTraversalPending || finalizationPending || kernelStatus?.action_executable === true
       || actionContract != null);
   const providerCallPermitted = eligible && (sourceTraversalPending || finalizationPending
     || kernelStatus?.provider_call_required === true
     || actionContract?.provider_call_required === true);
-  const terminalFailure = ['terminal_failure', 'failed'].includes(
-    input.checkpoint_status ?? checkpoint?.status);
-  const state = liveController ? 'actively_running'
+  const state = status === 'completed' ? 'completed'
+    : terminalFailure ? 'terminal_failure'
+      : liveController ? 'actively_running'
     : blockers.some((item) => item.reason_code.includes('requires_repair'))
       ? 'recoverable_after_automatic_repair'
-      : terminalFailure ? 'terminal_failure'
-        : eligible ? 'awaiting_safe_resume'
+      : eligible ? 'awaiting_safe_resume'
         : projection.pending_obligation_count > 0 || sourceTraversalPending || finalizationPending
           ? 'resume_blocked' : 'completed';
   return Object.freeze({
