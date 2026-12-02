@@ -134,7 +134,7 @@ import {
   selectRejectedTaggedFragments,
   summarizeMalformedRecoveryBudget,
 } from './malformed-output-recovery.js';
-import { repairSessionCandidateShapes } from './session-candidate-utils.js';
+import { createSessionCandidateAccounting, repairSessionCandidateShapes } from './session-candidate-utils.js';
 import {
   shouldVerifyPersistedPartialSessionRecords,
   verifyPersistedPartialSessionRecords,
@@ -195,7 +195,7 @@ async function verifySessionCandidates(candidates, existing) {
     const key = `${mem.type}|${text.toLowerCase()}`;
     if (seen.has(key)) {
       dispositions.duplicate_same_pass++;
-      rejected.push({ candidate: mem, disposition: 'rejected_duplicate' });
+      rejected.push({ candidate: mem, disposition: 'rejected_duplicate', reason: 'duplicate_same_pass' });
       return false;
     }
     seen.add(key);
@@ -213,9 +213,9 @@ async function verifySessionCandidates(candidates, existing) {
     ),
   );
   dispositions.duplicate_existing = Math.max(0, filtered.length - verified.length);
-  const verifiedIds = new Set(verified.map((candidate) => candidate._citation_candidate_id));
+  const verifiedCandidates = new Set(verified);
   for (const candidate of filtered) {
-    if (!verifiedIds.has(candidate._citation_candidate_id)) rejected.push({ candidate, disposition: 'rejected_duplicate' });
+    if (!verifiedCandidates.has(candidate)) rejected.push({ candidate, disposition: 'rejected_duplicate', reason: 'duplicate_existing' });
   }
   return { verified, superseded, confirmed, dispositions, rejected };
 }
@@ -408,17 +408,10 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
     return 0;
   }
   const sessionDiagnostics = options.sessionDiagnostics;
-  let parsedCandidateCount = 0;
-  let terminalCandidateCount = 0;
+  let candidateAccounting = null;
   let providerRequestSent = false;
   let providerResponseReceived = false;
   let persistenceStarted = false;
-  const recordDisposition = (name, count = 1) => {
-    if (!sessionDiagnostics || count <= 0) return;
-    sessionDiagnostics.terminalDispositions ??= {};
-    sessionDiagnostics.terminalDispositions[name] = (sessionDiagnostics.terminalDispositions[name] ?? 0) + count;
-    terminalCandidateCount += count;
-  };
 
   try {
     // Keep this exact filtered list for both prompt numbering and citation
@@ -1206,7 +1199,9 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
       parsedCandidates = primaryStructuredResult.records;
     }
     if (!parsedCandidates.length) {
-      if (sessionDiagnostics) sessionDiagnostics.malformedOutput = (sessionDiagnostics.malformedOutput ?? 0) + 1;
+      if (sessionDiagnostics && !recoveryOnlyMode && !journalReplayMode && providerRequestSent) {
+        sessionDiagnostics.malformedOutput = (sessionDiagnostics.malformedOutput ?? 0) + 1;
+      }
       let recovery;
       try {
         recovery = await recoverMalformedTaggedOutput({
@@ -1573,38 +1568,24 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
     const shapeRepair = repairSessionCandidateShapes(parsedCandidates, {
       recordScope: lifecycleAttemptId ?? coverageBase.source_fingerprint,
     });
+    candidateAccounting = createSessionCandidateAccounting(parsedCandidates.length, shapeRepair);
     parsedCandidates = shapeRepair.records;
+    const candidateWorkCount = parsedCandidates.length + shapeRepair.rejected.length;
     if (sessionDiagnostics && shapeRepair.repaired_count) {
       sessionDiagnostics.localCandidateShapeRepairs = (sessionDiagnostics.localCandidateShapeRepairs ?? 0)
         + shapeRepair.repaired_count;
     }
-    healthUpdate({ provider_outcome: 'completed', parser_outcome: 'parsed', candidates: { emitted: parsedCandidates.length } });
+    healthUpdate({ provider_outcome: 'completed', parser_outcome: 'parsed', candidates: { emitted: candidateWorkCount } });
     if (!pipeline.atomicCompletionEnabled) await emitLifecycleEvent('parser_evidence_enriched', {
       provider_attempt_id: lifecycleAttemptId,
       lifecycle: { parser_accepted_candidate_ids: parserAcceptedCandidateIds },
     });
-    const candidateWorkCount = parsedCandidates.length + shapeRepair.rejected.length;
-    const terminalRecords = new Map();
-    const recordTerminalCandidate = (candidate, disposition, reason = null) => {
-      const candidateId = candidate?._citation_candidate_id;
-      if (!candidateId || terminalRecords.has(candidateId)) return false;
-      terminalRecords.set(candidateId, { candidate_id: candidateId, parser_candidate_id: candidateIdentityOf(candidate),
-        terminal_disposition: disposition, reason });
-      return true;
-    };
-    for (const rejected of shapeRepair.rejected) {
-      recordTerminalCandidate(rejected.candidate, 'rejected_malformed', rejected.reason_code);
-    }
-    parsedCandidateCount = candidateWorkCount;
-    if (sessionDiagnostics) sessionDiagnostics.emitted = (sessionDiagnostics.emitted ?? 0) + candidateWorkCount;
-    recordDisposition('malformed_candidate', shapeRepair.rejected.length);
     // When the provider produced otherwise parseable session records but
     // omitted every citation, ask once for the *same records only* with their
     // source indices. Do not rerun extraction or persist uncited candidates.
     let repairRecovered = 0;
     let repairEligibleCount = 0;
-    let repairTerminalRecorded = false;
-    let repairMalformedCount = 0;
+    let repairFailure = null;
     // Must be visible to the final per-chunk diagnostics even when this
     // provider response contains no repairable candidates or returns NONE.
     let claimHashRecoveries = 0;
@@ -1620,7 +1601,7 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
       records_semantically_ambiguous: 0, records_semantically_unsupported: 0,
       records_rejected_claim_changed: 0, records_accepted_before_deduplication: 0,
       records_rejected_as_duplicate_after_repair: 0, records_rejected_by_later_validation: 0,
-      records_finally_persisted: 0, terminal_reason_counts: {}, repair_source_mapping: [],
+      terminal_reason_counts: {}, repair_source_mapping: [],
     };
     const recordRepairReason = (reason, count = 1) => {
       repairValidation.terminal_reason_counts[reason] = (repairValidation.terminal_reason_counts[reason] ?? 0) + count;
@@ -1629,12 +1610,6 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
     if (uncitedCandidates.length > 0) {
       repairEligibleCount = uncitedCandidates.length;
       repairValidation.candidates_sent = repairEligibleCount;
-      if (sessionDiagnostics) {
-        sessionDiagnostics.repairEligible = (sessionDiagnostics.repairEligible ?? 0) + repairEligibleCount;
-        // Attempts are candidates submitted to the one repair request, not
-        // merely the count of provider calls.
-        sessionDiagnostics.repairAttempts = (sessionDiagnostics.repairAttempts ?? 0) + repairEligibleCount;
-      }
       const formatRepairLines = (candidates) => candidates.map((candidate) => {
         const entities = (candidate._raw_entity_names ?? []).length ? `:entity=${candidate._raw_entity_names.join(',')}` : '';
         candidate._citation_claim_hash = stableCitationClaimHash(candidate);
@@ -1677,14 +1652,15 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
         }
         return records;
       };
+      const effectiveRepairPrompt = applyPromptOverride(repairPrompt, PROMPT_TASKS.SESSION_EXTRACTION, characterName);
+      candidateAccounting.startRepair(uncitedCandidates);
       try {
-        const repairedResponse = await generateMemoryExtract(applyPromptOverride(repairPrompt, PROMPT_TASKS.SESSION_EXTRACTION, characterName), {
+        const repairedResponse = await generateMemoryExtract(effectiveRepairPrompt, {
           responseLength: settings.session_response_length ?? 500,
           task: 'session-citation-repair',
         });
         if (!repairedResponse || repairedResponse.trim().toUpperCase() === 'NONE') {
-          if (sessionDiagnostics) sessionDiagnostics.repairReturnedNone = (sessionDiagnostics.repairReturnedNone ?? 0) + repairEligibleCount;
-          repairTerminalRecorded = true;
+          repairFailure = 'returned_none';
         } else {
           const originalsById = new Map(uncitedCandidates.map((candidate) => [candidate._citation_candidate_id, candidate]));
           const originalsByClaimHash = new Map(uncitedCandidates.map((candidate) => [candidate._citation_claim_hash, candidate]));
@@ -1722,11 +1698,7 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
             } else if (sessionDiagnostics) sessionDiagnostics.citation_repair_adaptive_retry.exhausted++;
           }
           repairHashesReturned = parsedRepair.filter((candidate) => candidate._citation_claim_hash).length;
-          if (!parsedRepair.length && sessionDiagnostics) {
-            sessionDiagnostics.repairMalformed = (sessionDiagnostics.repairMalformed ?? 0) + repairEligibleCount;
-            repairTerminalRecorded = true;
-          }
-          if (!parsedRepair.length) repairMalformedCount = repairEligibleCount;
+          if (!parsedRepair.length) repairFailure = 'malformed';
           const repairedIds = new Set();
           let parserRecoveries = 0;
           let unknownIdsReturned = 0;
@@ -1828,15 +1800,17 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
             matching.recovery_rate = matching.candidates_sent ? Number((matching.ids_matched / matching.candidates_sent).toFixed(4)) : 0;
           }
           if (repaired.length) {
-            for (const candidate of repaired) candidate.__sme_citation_repair = true;
+            for (const candidate of repaired) {
+              candidate.__sme_citation_repair = true;
+              candidateAccounting.recordRepairAssociation(candidate);
+            }
             const alreadyCited = parsedCandidates.filter((candidate) => (candidate.source_message_indices ?? []).length > 0);
             parsedCandidates.splice(0, parsedCandidates.length, ...alreadyCited, ...repaired);
             repairRecovered = repaired.length;
           }
         }
       } catch (error) {
-        if (sessionDiagnostics) sessionDiagnostics.repairProviderError = (sessionDiagnostics.repairProviderError ?? 0) + repairEligibleCount;
-        repairTerminalRecorded = true;
+        repairFailure = 'provider_error';
         smLog(`[Smart Memory Enhanced] Session citation repair failed: ${error.message}`);
       }
     }
@@ -1844,19 +1818,13 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
     // candidates disappear from diagnostics.  Every parsed item gets one
     // disposition: accepted later, rejected by validation, or quarantined.
     const citedCandidates = parsedCandidates.filter((candidate) => (candidate.source_message_indices ?? []).length > 0);
-    const missingProvenance = Math.max(0, parsedCandidates.length - citedCandidates.length);
-    if (sessionDiagnostics) {
-      sessionDiagnostics.missingProvenance = (sessionDiagnostics.missingProvenance ?? 0) + missingProvenance;
-      sessionDiagnostics.repairRecovered = (sessionDiagnostics.repairRecovered ?? 0) + repairRecovered;
-      if (repairEligibleCount && !repairTerminalRecorded) {
-        // Citation recovery alone is not a terminal success: candidates that
-        // still fail later validation are counted below after verification.
-        sessionDiagnostics.repairStillInvalid = (sessionDiagnostics.repairStillInvalid ?? 0) + Math.max(0, repairEligibleCount - repairRecovered);
-      }
+    const citedCandidateIds = new Set(citedCandidates.map((candidate) => candidate._citation_candidate_id));
+    const missing = uncitedCandidates.filter((candidate) => !citedCandidateIds.has(candidate._citation_candidate_id));
+    const missingProvenance = missing.length;
+    for (const candidate of missing) {
+      candidateAccounting.settle(candidate, 'rejected_missing_provenance',
+        repairFailure ?? 'response_candidate_unmatched', repairFailure ?? 'unmatched');
     }
-    // Uncited candidates are intentionally not stored. The repair pass above
-    // is their only chance to supply the already-required evidence.
-    recordDisposition('missing_provenance', missingProvenance);
     applyDirectProvenance(citedCandidates, sourceMessages, provenanceWindowStart, provenanceOriginalIndices);
 
     const {
@@ -1866,47 +1834,23 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
       dispositions: verificationDispositions,
       rejected: verificationRejected,
     } = await verifySessionCandidates(citedCandidates, existing);
-    if (sessionDiagnostics) {
-      sessionDiagnostics.validated = (sessionDiagnostics.validated ?? 0) + incoming.length;
-      // `batchVerify` classifies malformed syntax and duplicates. It does not
-      // make a semantic-support rejection, so do not mislabel those terminal
-      // outcomes as one (or count the same candidate twice).
-      const rejectedByValidation = 0;
-      sessionDiagnostics.rejectedByValidation = (sessionDiagnostics.rejectedByValidation ?? 0) + rejectedByValidation;
-      recordDisposition('semantic_support_rejected', rejectedByValidation);
-      recordDisposition('malformed_candidate', verificationDispositions.malformed_candidate);
-      recordDisposition('duplicate_same_pass', verificationDispositions.duplicate_same_pass);
-      recordDisposition('duplicate_existing', verificationDispositions.duplicate_existing);
-    }
     const acceptedAfterRepair = incoming.filter((candidate) => candidate.__sme_citation_repair).length;
     const repairRejectedAfterAssociation = verificationRejected.filter((entry) => entry.candidate?.__sme_citation_repair);
     repairValidation.records_accepted_before_deduplication = citedCandidates.filter((candidate) => candidate.__sme_citation_repair).length;
     repairValidation.records_rejected_as_duplicate_after_repair = repairRejectedAfterAssociation.filter((entry) => /duplicate/.test(entry.disposition)).length;
     repairValidation.records_rejected_by_later_validation = repairRejectedAfterAssociation.length;
-    repairValidation.records_finally_persisted = acceptedAfterRepair;
-    for (const rejected of repairRejectedAfterAssociation) recordRepairReason(rejected.disposition === 'rejected_duplicate' ? 'duplicate_existing' : 'failed_final_provenance_validation');
-    if (sessionDiagnostics) {
-      sessionDiagnostics.repairAccepted = (sessionDiagnostics.repairAccepted ?? 0) + acceptedAfterRepair;
-      if (repairEligibleCount && !repairTerminalRecorded && acceptedAfterRepair) {
-        sessionDiagnostics.repairStillInvalid = Math.max(0, (sessionDiagnostics.repairStillInvalid ?? 0) - acceptedAfterRepair);
-      }
+    for (const rejected of repairRejectedAfterAssociation) recordRepairReason(rejected.reason ?? 'invalid_candidate_shape');
+    for (const { candidate, disposition, reason } of verificationRejected) {
+      candidateAccounting.settle(candidate, disposition, reason ?? 'invalid_candidate_shape',
+        candidate.__sme_citation_repair ? 'rejected_after_association' : null);
     }
-    recordDisposition('accepted_after_citation_repair', acceptedAfterRepair);
-    recordDisposition('accepted_validated', Math.max(0, incoming.length - acceptedAfterRepair));
-    const citedCandidateIds = new Set(citedCandidates.map((candidate) => candidate._citation_candidate_id));
-    for (const candidate of uncitedCandidates) {
-      if (!citedCandidateIds.has(candidate._citation_candidate_id)) {
-        recordTerminalCandidate(candidate, 'rejected_missing_provenance', repairTerminalRecorded ? 'provider_omitted_citations' : 'response_candidate_unmatched');
-      }
+    for (const candidate of incoming) {
+      const repaired = candidate.__sme_citation_repair;
+      candidateAccounting.settle(candidate, repaired ? 'accepted_after_citation_repair' : 'accepted_initially',
+        null, repaired ? 'accepted' : null);
     }
-    for (const candidate of verificationRejected) recordTerminalCandidate(candidate.candidate, candidate.disposition, candidate.disposition === 'rejected_malformed' ? 'invalid_candidate_shape' : 'duplicate_candidate');
-    for (const candidate of incoming) recordTerminalCandidate(candidate, candidate.__sme_citation_repair ? 'accepted_after_citation_repair' : 'accepted_initially');
-    // A terminal record is mandatory even if a future verifier adds a new
-    // rejection class. This prevents an accounting gap from being reported as
-    // clean quality while retaining a bounded diagnostic reason for follow-up.
-    for (const candidate of parsedCandidates) recordTerminalCandidate(candidate, 'rejected_other', 'no_terminal_assignment');
     const acceptedParserIds = new Set(incoming.map(candidateIdentityOf));
-    const rejectedParserIdsFor = (matches) => [...new Set([...terminalRecords.values()]
+    const rejectedParserIdsFor = (matches) => [...new Set(candidateAccounting.rows()
       .filter((entry) => matches(entry.terminal_disposition)
         && !acceptedParserIds.has(entry.parser_candidate_id))
       .map((entry) => entry.parser_candidate_id))];
@@ -1915,39 +1859,9 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
       duplicate_candidate_ids: rejectedParserIdsFor((disposition) => disposition === 'rejected_duplicate'),
     };
     if (sessionDiagnostics) {
-      const pipeline = sessionDiagnostics.session_citation_pipeline ?? {
-        candidates_emitted: 0, initially_valid: 0, initial_provenance_failures: 0,
-        repair_eligible: 0, repair_attempted: 0, repair_recovered: 0,
-        repair_malformed: 0, repair_still_invalid: 0, repair_not_attempted: 0,
-        repair_unaccounted: 0, final_valid: 0, final_missing_provenance: 0,
-        final_malformed: 0, final_duplicates: 0, final_rejected: 0,
-        terminal_candidate_count: 0, terminal_dispositions_reconciled: true,
-        unaccounted_candidate_ids: [], candidate_terminal_records: [],
-      };
-      const terminalValues = [...terminalRecords.values()];
-      const unrepaired = terminalValues.filter((entry) => entry.terminal_disposition === 'rejected_missing_provenance').length;
-      pipeline.candidates_emitted += candidateWorkCount;
-      pipeline.initially_valid += parsedCandidates.length - uncitedCandidates.length;
-      pipeline.initial_provenance_failures += uncitedCandidates.length;
-      pipeline.repair_eligible += repairEligibleCount;
-      pipeline.repair_attempted += repairEligibleCount;
-      pipeline.repair_recovered += repairRecovered;
-      pipeline.repair_malformed += repairMalformedCount;
-      pipeline.repair_still_invalid += Math.max(0, unrepaired - repairMalformedCount);
-      pipeline.final_valid += incoming.length;
-      pipeline.final_missing_provenance += unrepaired;
-      pipeline.final_malformed += terminalValues.filter((entry) => entry.terminal_disposition === 'rejected_malformed').length;
-      pipeline.final_duplicates += terminalValues.filter((entry) => entry.terminal_disposition === 'rejected_duplicate').length;
-      pipeline.final_rejected += terminalValues.filter((entry) => entry.terminal_disposition.startsWith('rejected_')).length;
-      pipeline.terminal_candidate_count += terminalValues.length;
-      pipeline.candidate_terminal_records.push(...terminalValues.map((entry) => ({ ...entry, citation_mapping_strategy: sessionDiagnostics.provenanceMapping?.mapping_strategy ?? 'unknown' })));
-      pipeline.candidate_terminal_records = pipeline.candidate_terminal_records.slice(-200);
-      pipeline.unaccounted_candidate_ids = [];
-      pipeline.terminal_dispositions_reconciled = pipeline.candidates_emitted === pipeline.terminal_candidate_count;
-      sessionDiagnostics.session_citation_pipeline = pipeline;
-      const postAssociationRejected = Math.max(0, repairValidation.records_accepted_before_deduplication - acceptedAfterRepair);
+      const postAssociationRejected = repairRejectedAfterAssociation.length;
       const postAssociationReasonCounts = repairRejectedAfterAssociation.reduce((counts, rejected) => {
-        const reason = rejected.disposition === 'rejected_duplicate' ? 'duplicate_existing' : 'failed_final_provenance_validation';
+        const reason = rejected.reason ?? 'invalid_candidate_shape';
         counts[reason] = (counts[reason] ?? 0) + 1;
         return counts;
       }, {});
@@ -1961,7 +1875,7 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
       cumulativeValidation.repair_source_mapping.push(...repairValidation.repair_source_mapping);
       cumulativeValidation.repair_source_mapping = cumulativeValidation.repair_source_mapping.slice(-200);
       sessionDiagnostics.citation_repair_validation = cumulativeValidation;
-      const priorPostAssociation = sessionDiagnostics.citation_repair_post_association ?? { associated_valid: 0, accepted_after_validation: 0, rejected_after_association: 0, persisted: 0, rejected_after_association_by_reason: {} };
+      const priorPostAssociation = sessionDiagnostics.citation_repair_post_association ?? { associated_valid: 0, accepted_after_validation: 0, rejected_after_association: 0, rejected_after_association_by_reason: {} };
       sessionDiagnostics.citation_repair_post_association = {
         associated_valid: priorPostAssociation.associated_valid + repairRecovered,
         accepted_after_validation: priorPostAssociation.accepted_after_validation + acceptedAfterRepair,
@@ -1970,7 +1884,6 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
           counts[reason] = (priorPostAssociation.rejected_after_association_by_reason?.[reason] ?? 0) + count;
           return counts;
         }, { ...(priorPostAssociation.rejected_after_association_by_reason ?? {}) }),
-        persisted: priorPostAssociation.persisted + acceptedAfterRepair,
         accounting_reconciled: (priorPostAssociation.associated_valid + repairRecovered) === (priorPostAssociation.accepted_after_validation + acceptedAfterRepair) + (priorPostAssociation.rejected_after_association + postAssociationRejected),
       };
       sessionDiagnostics.claim_hash_association = {
@@ -2538,6 +2451,7 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
     });
     return added;
   } catch (err) {
+    candidateAccounting?.interrupt();
     if (err?.sme_operational_pause === true) {
       if (!err?.sme_live_health_finished) healthFinish({
         terminal_health: 'operationally_paused',
@@ -2574,10 +2488,6 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
       } else if (providerFailure) sessionDiagnostics.providerFailures = (sessionDiagnostics.providerFailures ?? 0) + 1;
       else if (persistenceFailure) sessionDiagnostics.persistenceFailures = (sessionDiagnostics.persistenceFailures ?? 0) + 1;
       else sessionDiagnostics.internalFailures = (sessionDiagnostics.internalFailures ?? 0) + 1;
-      // A request can fail after its initial response was parsed (for example,
-      // during embedding verification). Give every affected parsed candidate
-      // a terminal outcome so diagnostics still reconcile exactly.
-      recordDisposition('provider_or_parser_error', Math.max(0, parsedCandidateCount - terminalCandidateCount));
     }
     if (!err?.sme_live_health_finished) healthFinish({
       terminal_health: terminalHealth,
@@ -2595,6 +2505,8 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
     });
     console.error('[Smart Memory Enhanced] Session extraction failed:', err);
     throw err;
+  } finally {
+    candidateAccounting?.publish(sessionDiagnostics);
   }
 }
 

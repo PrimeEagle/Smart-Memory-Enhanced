@@ -186,10 +186,11 @@ const hooks = registerHooks({
       if (specifier === './logging.js') return stub('export const smLog = () => {};');
       if (specifier === './unified-inject.js') return stub('export const invalidateUnifiedCache = () => {};');
       if (specifier === './embeddings.js') return stub(
-        `export const batchVerify = async (records) => ({
-           passed: new Set(records.map(record => record.content.toLowerCase().trim())),
-           superseded: new Map(), confirmed: new Set(),
-         });
+        `export const batchVerify = async (records) => {
+           if (globalThis.smeTestSessionVerifierError) throw globalThis.smeTestSessionVerifierError;
+           return { passed: new Set(records.map(record => record.content.toLowerCase().trim())),
+             superseded: new Map(), confirmed: new Set() };
+         };
          export const getHardwareProfile = () => 'a';
          export const getEmbeddingBatch = async () => new Map();
          export const cosineSimilarity = () => 0;`);
@@ -743,7 +744,9 @@ for (const boundary of ['checkpoint', 'commit']) {
 for (const mode of ['no-update', 'record', 'receipt-failure', 'transport-failure', 'internal-session-retry', 'journal-reconciliation',
   'malformed-longterm-repartition',
   'response-save-failure', 'response-saved-interruption', 'response-shape-replay',
-  'response-shape-citations', 'response-shape-citations-partial',
+  'response-shape-citations', 'response-shape-citations-partial', 'response-citations-partial',
+  'response-citations-none', 'response-citations-malformed', 'response-citations-provider-error',
+  'response-citations-verifier-error',
   'truncated-structured-repartition', 'truncated-settlement-interruption']) {
 test(mode === 'record' ? 'both adapters replay local write failures and Session retries transport after reload'
   : mode === 'internal-session-retry' ? 'internal Session retry settles every attempt before the next registration'
@@ -752,6 +755,7 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
     : mode === 'response-shape-replay' ? 'Session saves both derived records from a retained reply with stable IDs and no retransmission'
     : mode === 'response-shape-citations' ? 'Session independently repairs citations for both parts and saves them under the original parser identity'
     : mode === 'response-shape-citations-partial' ? 'Session does not transfer one split part’s repaired citation to its sibling'
+    : mode.startsWith('response-citations-') ? `Session saves and exports the exact citation repair outcomes: ${mode}`
     : mode === 'journal-reconciliation' ? 'chunk reconciliation preserves real Long-Term and Session kernel acknowledgements through reload and export'
     : mode === 'malformed-longterm-repartition' ? 'malformed Long-Term parent needs no write and its committed children remain consistent after reload'
     : `real Long-Term adapter: ${mode}`, async () => {
@@ -1167,6 +1171,7 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
         }
         if (repartition) {
           const transmissions = [];
+          const sessionDiagnostics = {};
           globalThis.smeTestSessionProvider = async (_prompt, { task }) => {
             const running = Object.values(saved.ledger.obligations)
               .find((item) => item.tier === 'session' && item.current_state === 'provider_running');
@@ -1189,6 +1194,7 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
             extract: (selected) => {
               const window = selected.obligation?.source_range ?? range;
               return executeSessionTier(messages.slice(window.start, window.end + 1), null, {
+                sessionDiagnostics,
                 executionContext: makeExecutionContext(page, selected.action, selected),
               }, extractSessionMemories);
             },
@@ -1228,6 +1234,8 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
           assert.equal(resumed.status, 'complete');
           assert.deepEqual(transmissions.map(([start, end]) => [start, end]),
             [[0, 19], [0, 19], [0, 9], [10, 19]]);
+          assert.equal(sessionDiagnostics.malformedOutput, 1,
+            'only the malformed primary dispatch is counted, not recovery-only scheduler entry');
           metadata.catch_up_checkpoint.run_manifest.obligation_ledger = metadata.ledger;
           stageMemorizeSourceCheckpoint(metadata.catch_up_checkpoint, coverageOptions);
           await saveChatMetadata(context);
@@ -1243,9 +1251,30 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
         }
         if (responseBoundary) {
           const sessionDiagnostics = {};
+          const plainCitations = mode.startsWith('response-citations-');
+          const repairOutcome = mode.replace('response-citations-', '');
+          const citedContent = 'A left the spare key on the kitchen table.';
+          const claims = ['B took a bicycle to the shed yesterday.', 'A painted the back door green.',
+            'B packed the striped lunchbox for the trip.'];
           let citationIds = [];
           globalThis.smeTestSessionProvider = async (prompt, { task }) => {
             sessionCalls++;
+            if (plainCitations) {
+              if (task === 'session-citation-repair-single-candidate') return 'Malformed retry';
+              if (task === 'session-citation-repair') {
+                if (repairOutcome === 'none') return 'NONE';
+                if (repairOutcome === 'malformed') return 'This is not a citation record';
+                if (repairOutcome === 'provider-error') throw new Error('scripted citation provider failure');
+                const ids = [...new Set([...prompt.matchAll(/candidate_id=([\w-]+)/g)].map((match) => match[1]))];
+                assert.equal(ids.length, 3);
+                return ids.slice(0, 2).map((id, index) =>
+                  `[detail:2:session:sources=${index + 4}:candidate_id=${id}] ${claims[index]}`).join('\n');
+              }
+              // An initially cited same-pass duplicate is a separate candidate,
+              // not a response failure or another repair submission.
+              return [`[detail:2:session:sources=3] ${citedContent}`, `[detail:2:session:sources=3] ${citedContent}`,
+                ...claims.map((claim) => `[detail:2:session] ${claim}`)].join('\n');
+            }
             if (shapeCitations && task === 'session-citation-repair') {
               citationIds = [...new Set([...prompt.matchAll(/candidate_id=([\w-]+)/g)]
                 .map((match) => match[1]).filter((id) => id.includes('-part-')))];
@@ -1263,6 +1292,69 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
             }, extractSessionMemories),
             aggregate: () => assert.fail('single leaf does not aggregate'),
           });
+          if (plainCitations) {
+            if (repairOutcome === 'verifier-error') {
+              const error = new Error('scripted verifier failure after repair association');
+              globalThis.smeTestSessionVerifierError = error;
+              try {
+                await assert.rejects(extractSessionMemories(messages, null, {
+                  sessionDiagnostics, executionContext: makeExecutionContext('verification-interrupted'),
+                }), (cause) => cause === error);
+              } finally {
+                delete globalThis.smeTestSessionVerifierError;
+              }
+              assert.equal(sessionCalls, 2);
+              assert.equal(sessionDiagnostics.emitted, 5);
+              assert.equal(sessionDiagnostics.terminalTotal, 5);
+              assert.equal(sessionDiagnostics.terminalReconciled, true);
+              assert.equal(sessionDiagnostics.repairTerminalReconciled, true);
+              assert.equal(sessionDiagnostics.terminalDispositions.processing_interrupted, 4);
+              assert.equal(sessionDiagnostics.terminalDispositions.missing_provenance, 1);
+              assert.equal(sessionDiagnostics.repairAttempts, 3);
+              assert.equal(sessionDiagnostics.repairRecovered, 2);
+              assert.equal(sessionDiagnostics.repairAccepted, 0);
+              assert.equal(sessionDiagnostics.providerFailures ?? 0, 0);
+              assert.equal(saved.sessionMemories?.length ?? 0, 0);
+              return;
+            }
+            const result = await runSession('citation-accounting');
+            assert.equal(result.status, 'complete');
+            const recovered = repairOutcome === 'partial' ? 2 : 0;
+            assert.equal(sessionCalls, repairOutcome === 'malformed' ? 3 : 2);
+            assert.equal(result.history[0].result.value.added, 1 + recovered);
+            metadata.catch_up_checkpoint.run_manifest.obligation_ledger = metadata.ledger;
+            stageMemorizeSourceCheckpoint(metadata.catch_up_checkpoint, coverageOptions);
+            const publication = await commitMemorizeDiagnostics({ status: 'incomplete',
+              sessionExtraction: sessionDiagnostics }, {
+              stage: (report) => { metadata.catch_up_diagnostics = report; },
+              commit: async () => {
+                await saveChatMetadata(context);
+                await commitCatchUpTransaction(transaction);
+              },
+            });
+            assert.equal(publication.commit_error, null);
+            assert.equal(saved.catch_up_checkpoint.next_source_offset, 20);
+            const report = selectDiagnosticsProjection({ completedRun: saved.catch_up_diagnostics });
+            assert.equal(report.diagnostic_type, 'memorize_chat_run');
+            const projected = report.sessionExtraction;
+            assert.equal(projected.emitted, 5);
+            assert.equal(projected.terminalTotal, 5);
+            assert.equal(projected.terminalReconciled, true);
+            assert.equal(projected.repairTerminalReconciled, true);
+            assert.equal(projected.missingProvenance, 3 - recovered);
+            assert.equal(projected.repairAttempts, 3);
+            assert.equal(projected.repairAccepted, recovered);
+            assert.equal(projected.repairStillInvalid, repairOutcome === 'partial' ? 1 : 0);
+            assert.equal(projected.repairMalformed ?? 0, repairOutcome === 'malformed' ? 3 : 0);
+            assert.equal(projected.repairReturnedNone ?? 0, repairOutcome === 'none' ? 3 : 0);
+            assert.equal(projected.repairProviderError ?? 0, repairOutcome === 'provider-error' ? 3 : 0);
+            assert.equal(projected.terminalDispositions.duplicate_same_pass, 1);
+            assert.equal(projected.terminalDispositions.missing_provenance, 3 - recovered);
+            assert.equal(projected.session_citation_pipeline.initially_valid, 2);
+            assert.equal(projected.session_citation_pipeline.repair_unaccounted, 0);
+            assert.equal(saved.sessionMemories.length, 1 + recovered);
+            return;
+          }
           const assertSplitRecords = (attemptId) => {
             const records = saved.sessionMemories;
             const entry = exportProviderCompletionJournal(saved).entries.find((item) => item.attempt_id === attemptId);
@@ -1276,6 +1368,9 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
             assert.deepEqual(new Set(entry.persistence.durable_record_ids), new Set(records.map((record) => record.id)));
             const accounting = sessionDiagnostics.session_citation_pipeline;
             assert.equal(accounting.terminal_dispositions_reconciled, true);
+            assert.equal(accounting.parser_candidates_emitted, 1);
+            assert.equal(sessionDiagnostics.emitted, 2);
+            assert.equal(sessionDiagnostics.terminalTotal, 2);
             assert.equal(accounting.final_valid, 2);
             assert.equal(accounting.candidate_terminal_records.length, 2);
             assert.ok(accounting.candidate_terminal_records.every((item) => item.parser_candidate_id === parserIds[0]));
@@ -1293,6 +1388,11 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
               const accounting = sessionDiagnostics.session_citation_pipeline;
               assert.equal(accounting.terminal_dispositions_reconciled, true);
               assert.equal(accounting.final_missing_provenance, 1);
+              assert.equal(accounting.initially_valid, 0);
+              assert.equal(accounting.parser_candidates_emitted, 1);
+              assert.equal(sessionDiagnostics.terminalTotal, 2);
+              assert.equal(sessionDiagnostics.terminalDispositions.missing_provenance, 1);
+              assert.equal(sessionDiagnostics.repairStillInvalid, 1);
               const entry = exportProviderCompletionJournal(saved).entries.find((item) => item.attempt_id === attemptId);
               assert.deepEqual(Object.values(entry.durable_record_candidate_mappings), entry.parser_accepted_candidate_ids);
             } else {

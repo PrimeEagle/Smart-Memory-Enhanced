@@ -1044,20 +1044,12 @@ test('session extraction repairs citation-only omissions once and never persists
   assert.match(session, /malformed_output_repartition/);
   assert.match(settings, /sessionExtraction: \{/);
   assert.match(settings, /session_malformed_provider_output/);
-  for (const disposition of ['accepted_validated', 'accepted_after_citation_repair', 'missing_provenance', 'semantic_support_rejected', 'malformed_candidate', 'duplicate_same_pass', 'duplicate_existing']) {
-    assert.match(settings, new RegExp(disposition));
-    assert.match(session, new RegExp(`recordDisposition\\('${disposition}'`));
-  }
-  for (const providerOutcome of ['provider_or_parser_error', 'provider_returned_none']) assert.match(settings, new RegExp(providerOutcome));
-  assert.match(session, /rejectedByValidation/);
-  assert.match(session, /session_citation_pipeline/);
-  assert.match(session, /candidate_terminal_records/);
-  assert.match(session, /candidate_id/);
-  assert.match(session, /parsedCandidateCount - terminalCandidateCount/);
-  assert.match(settings, /sessionTerminalTotal/);
-  assert.match(settings, /name !== 'provider_returned_none'/);
+  assert.match(session, /createSessionCandidateAccounting/);
+  assert.match(session, /candidateAccounting\?\.publish\(sessionDiagnostics\)/);
+  assert.match(read('session-candidate-utils.js'), /candidate_terminal_records/);
+  assert.doesNotMatch(settings, /Object\.entries\(runResult\.sessionExtraction\.terminalDispositions/);
   assert.match(settings, /terminalReconciled/);
-  for (const repairField of ['repairEligible', 'repairProviderError', 'repairReturnedNone', 'repairMalformed', 'repairStillInvalid', 'repairSemanticallyUnsupported', 'repairAccepted']) {
+  for (const repairField of ['repairEligible', 'repairProviderError', 'repairReturnedNone', 'repairMalformed', 'repairStillInvalid', 'repairAccepted']) {
     assert.match(settings, new RegExp(repairField));
   }
 });

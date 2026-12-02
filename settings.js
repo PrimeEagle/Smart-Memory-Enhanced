@@ -295,8 +295,8 @@ import {
 } from './shortterm-recovery-utils.js';
 
 const SME_BUILD_IDENTITY = Object.freeze({
-  extension_version: '0.9.110',
-  build_fingerprint: 'sme-v0.9.110-action-based-resume-r1',
+  extension_version: '0.9.111',
+  build_fingerprint: 'sme-v0.9.111-session-candidate-accounting-r1',
   recovery_schema_version: SHORTTERM_RECOVERY_SCHEMA_VERSION,
   loaded_module_schema_versions: Object.freeze({
     shortterm_recovery: SHORTTERM_RECOVERY_SCHEMA_VERSION,
@@ -5117,23 +5117,14 @@ export function bindSettingsUI(ctrl) {
         repairReturnedNone: 0,
         repairMalformed: 0,
         repairStillInvalid: 0,
-        repairSemanticallyUnsupported: 0,
         repairAccepted: 0,
-        rejectedByValidation: 0,
         providerFailures: 0,
         providerReturnedNone: 0,
         malformedOutput: 0,
-        terminalDispositions: {
-          accepted_validated: 0,
-          accepted_after_citation_repair: 0,
-          missing_provenance: 0,
-          semantic_support_rejected: 0,
-          malformed_candidate: 0,
-          duplicate_same_pass: 0,
-          duplicate_existing: 0,
-          provider_or_parser_error: 0,
-          provider_returned_none: 0,
-        },
+        terminalDispositions: {},
+        terminalTotal: 0,
+        terminalReconciled: true,
+        repairTerminalReconciled: true,
       },
       profiles: { profiles_attempted: 0, profiles_parsed: 0, profiles_saved: 0, malformed_output: 0, malformed_output_details: [], attempts: [], terminal_accounting: null, family_role_pipeline_traces: [], family_coreference_traces: [], sibling_role_persistence_summary: [], family_role_persistence_summary: [], family_role_evidence_deduplication: [], family_role_trace_validation_failures: [], relationship_history_counts: [], profile_field_terminal_outcomes: [], profile_relationship_self_targets_rejected: { count: 0, records: [] }, profile_relationship_quality_breakdown: { fields_dropped_conflict: 0, fields_dropped_no_supported_descriptors: 0, fields_dropped_placeholder_only: 0, descriptors_rejected_unsupported: 0, descriptors_rejected_placeholder: 0, roles_unresolved: 0, canonical_roles_preserved: 0 }, sections_detected: { character_state: 0, world_state: 0, relationship_matrix: 0 }, fields: { accepted_exact: 0, accepted_normalized: 0, preserved_prior: 0, dropped_conflict: 0, dropped_speculative: 0, dropped_invalid_label: 0, dropped_unsupported: 0, dropped_malformed: 0 }, descriptor_outcomes: { accepted_exact: 0, accepted_normalized_synonym: 0, rejected_conflict: 0, rejected_unsupported: 0, rejected_placeholder: 0, rejected_malformed: 0, superseded_by_authoritative: 0 }, field_outcomes: { saved_with_all_descriptors: 0, saved_with_partial_descriptors: 0, preserved_authoritative_value: 0, dropped_no_supported_descriptors: 0, dropped_malformed_field: 0 }, relationship_descriptor_rejections: 0, relationship_field_rejections: 0, relationship_dropped_field_descriptor_count: 0, sections_parsed: 0, stale_fields_dropped: 0, speculative_fields_dropped: 0, unsupported_fields_dropped: 0, prior_fields_preserved: 0, relationship_conflicts_dropped: 0 },
       identity_review: { existing_at_start: extension_settings[MODULE_NAME]?.identity_review_queue?.length ?? 0, created_this_run: 0, resolved_this_run: 0, removed_as_duplicate: 0, remaining_at_end: extension_settings[MODULE_NAME]?.identity_review_queue?.length ?? 0 },
@@ -9071,18 +9062,10 @@ export function bindSettingsUI(ctrl) {
       const sessionFailureRatio = runResult.sessionExtraction.emitted > 0
         ? runResult.sessionExtraction.missingProvenance / runResult.sessionExtraction.emitted
         : 0;
-      const sessionTerminalTotal = Object.entries(runResult.sessionExtraction.terminalDispositions ?? {})
-        // `provider_or_parser_error` can represent already-parsed candidates
-        // whose later verification failed. `provider_returned_none` is only a
-        // request-level outcome and therefore has no candidate to reconcile.
-        .filter(([name]) => name !== 'provider_returned_none')
-        .reduce((total, [, count]) => total + Number(count ?? 0), 0);
-      runResult.sessionExtraction.terminalTotal = sessionTerminalTotal;
-      runResult.sessionExtraction.terminalReconciled = sessionTerminalTotal === runResult.sessionExtraction.emitted;
       if (!runResult.sessionExtraction.terminalReconciled) qualityReasons.push({
         code: 'session_terminal_dispositions_unreconciled',
         tier: 'session',
-        message: `${runResult.sessionExtraction.emitted} parsed candidates but ${sessionTerminalTotal} terminal dispositions.`,
+        message: `${runResult.sessionExtraction.emitted} Session candidate work units but ${runResult.sessionExtraction.terminalTotal} terminal dispositions; ${runResult.sessionExtraction.session_citation_pipeline?.accounting_conflicts ?? 0} conflicting assignments.`,
       });
       if (sessionFailureRatio > 0.5) qualityReasons.push({
         code: 'session_provenance_quarantine_majority',
@@ -9175,21 +9158,11 @@ export function bindSettingsUI(ctrl) {
       });
       const entityLinkRepairs = reconciliation.integrity_audit?.entity_link_repairs ?? {};
       const repairs = runResult.sessionExtraction;
-      // The terminal-record pipeline is authoritative. Legacy aggregate
-      // counters intentionally describe overlapping stages (for example a
-      // recovered record is also a completed repair), so adding them produces
-      // a false quality failure even when every emitted candidate reconciles.
       const citationPipeline = repairs.session_citation_pipeline;
-      const repairTerminalTotal = citationPipeline?.terminal_candidate_count ?? 0;
-      repairs.repairTerminalReconciled = citationPipeline
-        ? Boolean(citationPipeline.terminal_dispositions_reconciled)
-        : ((repairs.repairAccepted ?? 0) + (repairs.repairProviderError ?? 0) + (repairs.repairReturnedNone ?? 0) + (repairs.repairMalformed ?? 0) + (repairs.repairStillInvalid ?? 0) + (repairs.repairSemanticallyUnsupported ?? 0)) === (repairs.repairAttempts ?? 0);
       if (!repairs.repairTerminalReconciled) qualityReasons.push({
         code: 'session_citation_repair_counters_unreconciled',
         tier: 'session',
-        message: citationPipeline
-          ? `${citationPipeline.unaccounted_candidate_ids?.length ?? 0} citation-repair candidates lack a terminal disposition.`
-          : `${repairs.repairAttempts ?? 0} citation-repair candidates but ${repairTerminalTotal} repair terminal outcomes.`,
+        message: `${citationPipeline?.repair_unaccounted ?? 0} citation-repair candidates lack a repair outcome.`,
       });
       const exhaustedCitationCandidates = Number(repairs.citation_repair_adaptive_retry?.exhausted ?? 0);
       if (exhaustedCitationCandidates > 0) qualityReasons.push({

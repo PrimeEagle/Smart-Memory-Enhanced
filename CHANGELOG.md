@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.111] - 2026-12-02
+
+- Fixed false Session accounting warnings after a partial citation repair. Candidates still missing citations are counted as rejected, and the summary and detailed export use the same per-candidate outcomes.
+- Session diagnostics now distinguish parsed candidates from work units created by splitting a candidate, and no longer report validation as a successful save.
+- Recovery steps that do not send a provider request no longer count as new malformed Session replies.
+- Added integration coverage for partial citation repair, empty and malformed replies, provider and verifier failures, and diagnostic export after saving and reloading.
+
 ## [0.9.110] - 2026-12-02
 
 - Fixed a disabled **Resume Incomplete Run** button when a valid Memorize Chat checkpoint had no pending extraction obligation, including before the first chunk was committed.
