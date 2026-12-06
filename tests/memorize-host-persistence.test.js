@@ -15,7 +15,7 @@ import { retainResponseBeforeReceipt } from '../memorize-tier-pipeline.js';
 import { acknowledgeProviderCompletionLedger, recordProviderCompletion, exportProviderCompletionJournal, inspectProviderCompletionConsistency } from '../provider-completion-journal.js';
 import { settleOrphanedProviderAttempts, settleProviderTransportFailure } from '../provider-attempt-audit.js';
 import { aggregateMemorizeObligationParents, applyMemorizeLifecycleEvent, createMemorizeObligationLedger,
-  recordMemorizeControllerExit,
+  projectMemorizeObligationLedger, recordMemorizeControllerExit,
   reconcileMemorizeLifecycleFromJournal, reconcileMemorizeRunningObligations } from '../memorize-obligation-ledger.js';
 import { rebuildMemorizeManifestProjection, selectMemorizeSourceTierWork,
   stageMemorizeSourceCheckpoint } from '../memorize-authority-model.js';
@@ -186,9 +186,11 @@ const hooks = registerHooks({
       if (specifier === './logging.js') return stub('export const smLog = () => {};');
       if (specifier === './unified-inject.js') return stub('export const invalidateUnifiedCache = () => {};');
       if (specifier === './embeddings.js') return stub(
-        `export const batchVerify = async (records) => {
+        `export const batchVerify = async (records, existing) => {
            if (globalThis.smeTestSessionVerifierError) throw globalThis.smeTestSessionVerifierError;
-           return { passed: new Set(records.map(record => record.content.toLowerCase().trim())),
+           const passed = records.filter(record => !globalThis.smeTestRejectExistingSessionDuplicate
+             || !existing.some(prior => prior.content === record.content));
+           return { passed: new Set(passed.map(record => record.content.toLowerCase().trim())),
              superseded: new Map(), confirmed: new Set() };
          };
          export const getHardwareProfile = () => 'a';
@@ -742,11 +744,13 @@ for (const boundary of ['checkpoint', 'commit']) {
 }
 
 for (const mode of ['no-update', 'record', 'receipt-failure', 'transport-failure', 'internal-session-retry', 'journal-reconciliation',
+  'journal-reconciliation-verifier-duplicate',
   'malformed-longterm-repartition',
   'response-save-failure', 'response-saved-interruption', 'response-shape-replay',
   'response-shape-citations', 'response-shape-citations-partial', 'response-citations-partial',
   'response-citations-none', 'response-citations-malformed', 'response-citations-provider-error',
-  'response-citations-verifier-error',
+  'response-citations-verifier-error', 'response-all-rejected-shape', 'response-all-rejected-provenance',
+  'response-source-shape-long', 'response-source-shape-short',
   'truncated-structured-repartition', 'truncated-settlement-interruption']) {
 test(mode === 'record' ? 'both adapters replay local write failures and Session retries transport after reload'
   : mode === 'internal-session-retry' ? 'internal Session retry settles every attempt before the next registration'
@@ -756,7 +760,10 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
     : mode === 'response-shape-citations' ? 'Session independently repairs citations for both parts and saves them under the original parser identity'
     : mode === 'response-shape-citations-partial' ? 'Session does not transfer one split part’s repaired citation to its sibling'
     : mode.startsWith('response-citations-') ? `Session saves and exports the exact citation repair outcomes: ${mode}`
+    : mode.startsWith('response-all-rejected-') ? `Session atomically settles and resumes a wholly rejected reply: ${mode}`
+    : mode.startsWith('response-source-shape-') ? `Session repairs only the malformed candidate from its citations: ${mode}`
     : mode === 'journal-reconciliation' ? 'chunk reconciliation preserves real Long-Term and Session kernel acknowledgements through reload and export'
+    : mode === 'journal-reconciliation-verifier-duplicate' ? 'duplicate-only Session reply retains rejection evidence without a write or an invented acceptance'
     : mode === 'malformed-longterm-repartition' ? 'malformed Long-Term parent needs no write and its committed children remain consistent after reload'
     : `real Long-Term adapter: ${mode}`, async () => {
   const rejectReceipt = mode === 'receipt-failure';
@@ -767,6 +774,8 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
   const shapeCitations = mode.startsWith('response-shape-citations');
   const partialShapeCitations = mode === 'response-shape-citations-partial';
   const splitShape = shapeReplay || shapeCitations;
+  const sourceShape = mode.startsWith('response-source-shape-');
+  const sourceExcerpt = 'Ford stores the spare key under the blue bowl.';
   const sentences = [
     'A left the spare key on the kitchen table beside a ceramic bowl painted with small white flowers so a visiting neighbor could get into the house during the afternoon.',
     'B moved the bicycle into the garden shed behind the garage after replacing the broken chain and checking that both front and rear tires held enough air.',
@@ -774,7 +783,8 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
   const interruptedBeforeSplit = mode === 'truncated-settlement-interruption';
   const repartition = mode === 'truncated-structured-repartition' || interruptedBeforeSplit;
   let interruptSplit = interruptedBeforeSplit;
-  const reconcileJournal = mode === 'journal-reconciliation';
+  const reconcileJournal = mode.startsWith('journal-reconciliation');
+  const verifierDuplicate = mode === 'journal-reconciliation-verifier-duplicate';
   const malformedLongTerm = mode === 'malformed-longterm-repartition';
   const producesRecord = mode === 'record' || internalRetry || responseBoundary || repartition || reconcileJournal;
   const logical_run_id = 'real-longterm-first-chunk';
@@ -894,6 +904,7 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
     });
     const messages = Array.from({ length: 20 }, (_, i) => ({
       name: i % 2 ? 'A' : 'B', mes: splitShape && (i === 3 || i === 4) ? sentences[i - 3]
+        : sourceShape && i === 4 ? sourceExcerpt
         : i === 1 ? 'I keep a blue bicycle.'
         : i === 3 ? 'I left the spare key on the kitchen table.' : `Fixture message ${i}`, __sme_original_index: i,
     }));
@@ -1075,9 +1086,14 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
             sessionCalls++;
             return `[detail:2:session:sources=3] ${content}`;
           };
-          assert.equal(await extractSessionMemories(messages, null, {
-            executionContext: makeExecutionContext('journal-reconciliation'),
-          }), 0);
+          globalThis.smeTestRejectExistingSessionDuplicate = verifierDuplicate;
+          try {
+            assert.equal(await extractSessionMemories(messages, null, {
+              executionContext: makeExecutionContext('journal-reconciliation'),
+            }), 0);
+          } finally {
+            delete globalThis.smeTestRejectExistingSessionDuplicate;
+          }
           const findEntries = (data) => data.provider_completion_journal.order
             .map((id) => data.provider_completion_journal.entries[id])
             .filter((entry) => entry.ledger_transition?.command_id && entry.terminal_outcome === 'completed');
@@ -1093,6 +1109,9 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
           assert.equal(session.ledger_transition.disposition, 'explicit_no_update');
           assert.equal(session.persistence.status, 'not_needed');
           assert.equal(session.manifest_transition.disposition, 'explicit_no_update');
+          assert.equal(session.parser_accepted_candidate_ids.length, 1);
+          assert.deepEqual(session.validation_accepted_candidate_ids, verifierDuplicate ? [] : session.parser_accepted_candidate_ids);
+          assert.deepEqual(session.validation_rejected_candidate_ids, verifierDuplicate ? session.parser_accepted_candidate_ids : []);
           assert.equal(longTerm.manifest_transition.disposition, 'leaf_covered');
           const reconcile = (data) => reconcileMemorizeLifecycleFromJournal(data.ledger, {
             logical_run_id, journal: data.provider_completion_journal,
@@ -1116,10 +1135,15 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
             entry.manifest_transition = { status: 'pending' };
             entry.logical_completed_at = null;
           }
+          const reloadedSession = reloadedEntries.find((entry) => entry.tier === 'session');
+          reloadedSession.parser_accepted_candidate_ids = [];
+          reloadedSession.validation_rejected_candidate_ids = [];
           const repaired = reconcile(reloaded);
           assert.equal(repaired.mutations, 0);
           assert.equal(repaired.journal_receipt_mutations, 2);
           assert.deepEqual(reloadedEntries.map((entry) => entry.ledger_transition), verifiedBefore);
+          assert.deepEqual(reloadedSession.parser_accepted_candidate_ids, session.parser_accepted_candidate_ids);
+          assert.deepEqual(reloadedSession.validation_rejected_candidate_ids, session.validation_rejected_candidate_ids);
           const secondPassBefore = structuredClone(reloaded);
           const repeated = reconcile(reloaded);
           assert.equal(repeated.mutations, 0);
@@ -1144,10 +1168,16 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
           const currentSession = recordProviderCompletion(lateObservation, physical, {
             persistence: { status: 'verified_existing' },
             ledger_transition: { status: 'pending_reconciliation', requested_disposition: 'durably_committed' },
+            validation: { status: 'rejected' },
+            validation_accepted_candidate_ids: ['stale-observation'],
+            validation_rejected_candidate_ids: [],
           });
           assert.equal(currentSession.persistence.status, 'not_needed');
           assert.equal(currentSession.ledger_transition.disposition, 'explicit_no_update');
           assert.equal(currentSession.downstream_cursor, 'fully_terminal');
+          assert.equal(currentSession.validation.status, verifierDuplicate ? 'validated_no_update' : 'accepted');
+          assert.deepEqual(currentSession.validation_accepted_candidate_ids, session.validation_accepted_candidate_ids);
+          assert.deepEqual(currentSession.validation_rejected_candidate_ids, session.validation_rejected_candidate_ids);
           const pruned = structuredClone(reloaded);
           const prunedEntry = findEntries(pruned)[0];
           delete pruned.ledger.execution_kernel.applied_commands[prunedEntry.command_id];
@@ -1251,14 +1281,33 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
         }
         if (responseBoundary) {
           const sessionDiagnostics = {};
+          const allRejected = mode.startsWith('response-all-rejected-');
+          const invalidShape = mode.endsWith('-shape');
           const plainCitations = mode.startsWith('response-citations-');
           const repairOutcome = mode.replace('response-citations-', '');
           const citedContent = 'A left the spare key on the kitchen table.';
+          const duplicateClaims = ['A fixed the front gate.', 'B checked the shed.', 'A bought a red bicycle.', 'B found an old camera.'];
+          const malformedClaim = mode.endsWith('-short') ? 'Ford' : `Private long fragment ${'without a sentence boundary '.repeat(12)}${sourceExcerpt}`;
           const claims = ['B took a bicycle to the shed yesterday.', 'A painted the back door green.',
             'B packed the striped lunchbox for the trip.'];
           let citationIds = [];
           globalThis.smeTestSessionProvider = async (prompt, { task }) => {
             sessionCalls++;
+            if (sourceShape) {
+              assert.equal(sessionCalls, 1, 'shape recovery must not dispatch another provider request');
+              return [...duplicateClaims.map((claim) => `[detail:2:session:sources=3] ${claim}`),
+                `[detail:2:session:sources=4] ${malformedClaim}`].join('\n');
+            }
+            if (allRejected) {
+              if (task === 'session-citation-repair') {
+                assert.equal(invalidShape, false);
+                return 'NONE';
+              }
+              if (sessionCalls > 1) return `[detail:2:session:sources=3] ${citedContent}`;
+              if (!invalidShape) return claims.map((claim) => `[detail:2:session] ${claim}`).join('\n');
+              return Array.from({ length: 5 }, (_, i) =>
+                `[detail:2:session:sources=3] Candidate ${i} ${'one unsupported sentence segment '.repeat(10)}`).join('\n');
+            }
             if (plainCitations) {
               if (task === 'session-citation-repair-single-candidate') return 'Malformed retry';
               if (task === 'session-citation-repair') {
@@ -1292,6 +1341,111 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
             }, extractSessionMemories),
             aggregate: () => assert.fail('single leaf does not aggregate'),
           });
+          if (sourceShape) {
+            metadata.sessionMemories = duplicateClaims.map((content, i) => ({
+              id: `existing-${i}`, type: 'detail', content, ts: 1, consolidated: false, expiration: 'session',
+            }));
+            globalThis.smeTestRejectExistingSessionDuplicate = true;
+            try {
+              const result = await runSession('source-excerpt-repair');
+              assert.equal(result.status, 'complete');
+              assert.equal(result.history[0].result.value.added, 1);
+            } finally {
+              delete globalThis.smeTestRejectExistingSessionDuplicate;
+            }
+            metadata.catch_up_checkpoint.run_manifest.obligation_ledger = metadata.ledger;
+            stageMemorizeSourceCheckpoint(metadata.catch_up_checkpoint, coverageOptions);
+            const publication = await commitMemorizeDiagnostics({ status: 'incomplete',
+              sessionExtraction: sessionDiagnostics }, {
+              stage: (report) => { metadata.catch_up_diagnostics = report; },
+              commit: async () => {
+                await saveChatMetadata(context);
+                await commitCatchUpTransaction(transaction);
+              },
+            });
+            assert.equal(publication.commit_error, null);
+            assert.equal(sessionCalls, 1);
+            assert.equal(saved.catch_up_checkpoint.next_source_offset, 20);
+            const added = saved.sessionMemories.find(({ id }) => id.includes('-source-excerpt'));
+            assert.equal(added.content, sourceExcerpt);
+            assert.deepEqual(added.source_message_indices, [4]);
+            assert.equal(saved.sessionMemories.length, 5);
+            const report = selectDiagnosticsProjection({ completedRun: saved.catch_up_diagnostics });
+            const extraction = report.sessionExtraction;
+            assert.equal(extraction.terminalReconciled, true);
+            assert.equal(extraction.terminalDispositions.duplicate_existing, 4);
+            const repaired = extraction.session_citation_pipeline.candidate_terminal_records.find(({ shape }) => shape);
+            assert.equal(repaired.shape.outcome, 'source_excerpt_recovered');
+            assert.equal(repaired.shape.normalized_length, malformedClaim.length);
+            assert.equal(repaired.shape.reason_code, mode.endsWith('-short')
+              ? 'content_below_minimum_length' : 'content_above_maximum_length');
+            assert.doesNotMatch(JSON.stringify(extraction), /Private long fragment|stores the spare key/);
+            const consistency = inspectProviderCompletionConsistency({ metadata: saved, ledger: saved.ledger,
+              provider_audit: saved.live_memory_health.provider_attempt_audit });
+            assert.equal(consistency.consistent, true, JSON.stringify(consistency.violations));
+            return;
+          }
+          if (allRejected) {
+            const reason = invalidShape ? 'invalid_candidate_shape' : 'missing_provenance';
+            const leaf = () => Object.values(saved.ledger.obligations).find((item) => item.tier === 'session');
+            const journal = () => exportProviderCompletionJournal(saved).entries.filter((item) => item.tier === 'session');
+            const sessionCallsBefore = invalidShape ? 1 : 2;
+            await assert.rejects(extractSessionMemories(messages, null, {
+              sessionDiagnostics, executionContext: makeExecutionContext('all-rejected-before-reload'),
+            }), { code: 'SME_DOWNSTREAM_VALIDATION_PENDING', sme_reason_code: reason });
+            assert.equal(sessionCalls, sessionCallsBefore);
+            assert.equal(saved.sessionMemories?.length ?? 0, 0);
+            assert.equal(saved.catch_up_checkpoint.next_source_offset, 0);
+            assert.equal(leaf().current_state, 'pending_recovery');
+            assert.equal(leaf().checkpoint_eligible, false);
+            assert.equal(leaf().exact_reason_code, reason);
+            const rejectedIds = leaf().lifecycle.downstream_rejected_candidate_ids;
+            assert.equal(rejectedIds.length, invalidShape ? 5 : 3);
+            assert.deepEqual(leaf().lifecycle.parser_accepted_candidate_ids, rejectedIds);
+            assert.deepEqual(leaf().lifecycle.downstream_accepted_candidate_ids, []);
+            const rejected = journal()[0];
+            assert.deepEqual(rejected.parser_accepted_candidate_ids, rejectedIds);
+            assert.deepEqual(rejected.validation_rejected_candidate_ids, rejectedIds);
+            assert.equal(rejected.validation.status, 'rejected');
+            assert.equal(rejected.validation.reason_code, reason);
+            assert.equal(rejected.persistence.status, 'not_applicable');
+            assert.equal(rejected.ledger_transition.status, 'applied_verified');
+            assert.equal(rejected.ledger_transition.disposition, 'pending_recovery');
+            assert.equal(rejected.logical_completed_at, null);
+            if (invalidShape) {
+              const rows = sessionDiagnostics.session_citation_pipeline.candidate_terminal_records;
+              assert.ok(rows.every(({ shape }) => shape.reason_code === 'content_above_maximum_length'
+                && shape.normalized_length > 240 && shape.outcome === 'source_repair_no_matching_excerpt'));
+            }
+            rollbackCatchUpTransaction(transaction);
+            metadata = structuredClone(saved);
+            context = { ...context, chatMetadata: { [META_KEY]: metadata } };
+            globalThis.smeTestExtractionContext = context;
+            transaction = beginCatchUpTransaction(context, { page_instance_id: 'page:validation-reload' });
+            const checkpoint = { ...metadata.catch_up_checkpoint, status: 'awaiting_manual_resume',
+              run_manifest: { ...metadata.catch_up_checkpoint.run_manifest, obligation_ledger: metadata.ledger } };
+            const { authority, eligibility } = evaluateCatchUpResumePreflight(checkpoint, metadata);
+            assert.equal(authority.resume_eligible, true, JSON.stringify(authority.resume_blockers));
+            assert.equal(eligibility.next_eligible_action, 'dispatch_provider_request');
+            assert.equal(selectMemorizeSourceTierWork(metadata.ledger, range, enabled_tiers).longterm.dispatch, false);
+            assert.equal((await runSession('all-rejected-after-reload')).status, 'complete');
+            assert.equal(sessionCalls, sessionCallsBefore + 1);
+            metadata.catch_up_checkpoint.run_manifest.obligation_ledger = metadata.ledger;
+            stageMemorizeSourceCheckpoint(metadata.catch_up_checkpoint, coverageOptions);
+            await saveChatMetadata(context);
+            await commitCatchUpTransaction(transaction);
+            assert.equal(saved.catch_up_checkpoint.next_source_offset, 20);
+            assert.deepEqual(saved.sessionMemories.map((memory) => memory.content), [citedContent]);
+            assert.deepEqual(saved.saved_records.map((record) => record.id), [recordId]);
+            const acceptedIds = leaf().lifecycle.downstream_accepted_candidate_ids;
+            assert.equal(acceptedIds.length, 1);
+            assert.ok(!rejectedIds.includes(acceptedIds[0]), 'a new physical reply must have a distinct candidate identity');
+            assert.equal(projectMemorizeObligationLedger(saved.ledger).invariants.valid, true);
+            const consistency = inspectProviderCompletionConsistency({ metadata: saved, ledger: saved.ledger,
+              provider_audit: saved.live_memory_health.provider_attempt_audit });
+            assert.equal(consistency.consistent, true, JSON.stringify(consistency.violations));
+            return;
+          }
           if (plainCitations) {
             if (repairOutcome === 'verifier-error') {
               const error = new Error('scripted verifier failure after repair association');
@@ -1352,6 +1506,10 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
             assert.equal(projected.terminalDispositions.missing_provenance, 3 - recovered);
             assert.equal(projected.session_citation_pipeline.initially_valid, 2);
             assert.equal(projected.session_citation_pipeline.repair_unaccounted, 0);
+            const [completion] = exportProviderCompletionJournal(saved).entries.filter(({ tier }) => tier === 'session');
+            assert.equal(completion.parser_accepted_candidate_ids.length, 5);
+            assert.equal(completion.validation_accepted_candidate_ids.length, 1 + recovered);
+            assert.equal(completion.validation_rejected_candidate_ids.length, 4 - recovered);
             assert.equal(saved.sessionMemories.length, 1 + recovered);
             return;
           }
@@ -1422,6 +1580,10 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
             : hadDurableReply ? 'provider_response_received' : 'provider_running');
           const attemptId = sessionLeaf.provider_attempt_lineage.at(-1);
           assert.equal(saved.provider_completion_journal.entries[attemptId].response_text != null, hadDurableReply);
+          if (shapeReplay) {
+            assert.deepEqual(sessionLeaf.lifecycle.downstream_accepted_candidate_ids, [],
+              'a failed write leaves candidate dispositions to the verified journal replay');
+          }
           rollbackCatchUpTransaction(transaction);
           metadata = structuredClone(saved);
           settleOrphanedProviderAttempts(metadata, { logical_run_id });

@@ -121,6 +121,16 @@ export function preparePersistenceCommand(commandValue = {}) {
         code: 'SME_VALIDATION_CANDIDATE_NOT_PARSER_ACCEPTED', candidate_id: candidateId,
       });
   }
+  for (const candidateId of validation.rejected_candidate_ids) {
+    if (!parserIds.has(candidateId)) throw Object.assign(
+      new Error('Validation rejected a candidate that the parser did not accept.'), {
+        code: 'SME_VALIDATION_REJECTION_NOT_PARSER_ACCEPTED', candidate_id: candidateId,
+      });
+    if (validationIds.has(candidateId)) throw Object.assign(
+      new Error('A candidate cannot be both accepted and rejected by validation.'), {
+        code: 'SME_VALIDATION_CANDIDATE_DISPOSITION_CONFLICT', candidate_id: candidateId,
+      });
+  }
   for (const [recordId, candidateIdValue] of Object.entries(
     persistence.durable_record_candidate_map)) {
     const candidateId = String(candidateIdValue ?? '').trim();

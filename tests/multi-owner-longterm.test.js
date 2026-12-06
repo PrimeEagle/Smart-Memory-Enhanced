@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { LONGTERM_CANDIDATE_MIN_LENGTH, LONGTERM_CANDIDATE_MAX_LENGTH } from '../constants.js';
 import {
   buildMultiOwnerLongtermPrompt,
   dispatchMultiOwnerLongtermBatch,
@@ -73,4 +74,5 @@ test('prompt contains the full owner list and a one-owner-per-record contract', 
   const prompt = buildMultiOwnerLongtermPrompt('SOURCE', owners);
   for (const owner of owners) assert.match(prompt, new RegExp(`"${owner}"`));
   assert.match(prompt, /exactly one per record/);
+  assert.ok(prompt.includes(`${LONGTERM_CANDIDATE_MIN_LENGTH}–${LONGTERM_CANDIDATE_MAX_LENGTH} characters`));
 });

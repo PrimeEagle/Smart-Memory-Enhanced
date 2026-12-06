@@ -52,6 +52,9 @@
  * omit it when no named entities are relevant rather than hallucinating names.
  */
 
+import { LONGTERM_CANDIDATE_MIN_LENGTH, LONGTERM_CANDIDATE_MAX_LENGTH,
+  SESSION_CANDIDATE_MIN_LENGTH, SESSION_CANDIDATE_MAX_LENGTH } from './constants.js';
+
 // Prepended to every extraction prompt to prevent the local model from
 // slipping into roleplay mode instead of producing structured output.
 // Local Ollama models often ignore the systemPrompt parameter, so this
@@ -219,6 +222,8 @@ CANONICAL GRAMMAR — use this exact key spelling and order immediately below:
 [type:score:expiration:entity=Name/type:sources=0,2] claim text
 The optional entity field may be omitted. The sources field is mandatory. Use a colon between modifiers, one equals sign after each key, and commas only within entity and sources lists.
 Valid example: [revelation:3:permanent:entity=<ENTITY_A>/character,<ENTITY_B>/character:sources=0,2] <ENTITY_A> revealed the stated relationship to <ENTITY_B>.
+
+Each claim must be one self-contained detail of ${SESSION_CANDIDATE_MIN_LENGTH}–${SESSION_CANDIDATE_MAX_LENGTH} characters, not including its bracket tag. Do not emit bare names or pack several details into one long sentence.
 
 FINAL RULE: Output only records matching that canonical grammar. No headers, intros, explanations, duplicate keys, legacy key aliases, or alternate delimiters.
 If nothing new, output exactly: NONE`
@@ -810,6 +815,8 @@ CANONICAL GRAMMAR — use this exact key spelling and order immediately below:
 [type:score:expiration:entity=Name/type:sources=0,2] claim text
 The optional entity field may be omitted. The sources field is mandatory. Use a colon between modifiers, one equals sign after each key, and commas only within entity and sources lists.
 Valid example: [relationship:3:permanent:entity=<ENTITY_A>/character,<ENTITY_B>/character:sources=0,2] The conversation states the relationship between <ENTITY_A> and <ENTITY_B>.
+
+Each claim must be one self-contained detail of ${LONGTERM_CANDIDATE_MIN_LENGTH}–${LONGTERM_CANDIDATE_MAX_LENGTH} characters, not including its bracket tag.
 
 FINAL RULE: Output only records matching that canonical grammar. No headers, intros, explanations, duplicate keys, legacy key aliases, or alternate delimiters.
 If there is nothing new worth preserving, output exactly: NONE`

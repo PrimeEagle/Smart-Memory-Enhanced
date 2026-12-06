@@ -297,16 +297,17 @@ export function applyProviderCompletion(aggregateValue, command, now = Date.now(
         : validation.status === 'rejected' ? 'validation_rejected' : 'validation_accepted';
       const validationState = validation.status === 'partial' ? 'validation_partial'
         : validation.status === 'rejected' ? 'validation_rejected' : 'validation_accepted';
-      const downstreamAcceptedCandidateIds = ['accepted', 'validated_no_update']
-        .includes(validation.status) && !validation.accepted_candidate_ids.length
-        ? parser.accepted_candidate_ids : validation.accepted_candidate_ids;
+      // A failed write that will replay the response has not settled the
+      // candidate dispositions. Replay may re-run downstream citation repair.
+      const settlesCandidates = !(persistence.status === 'rejected'
+        && command.terminal === false && command.next_action === 'apply_journaled_provider_completion');
       applyRequiredEvent(aggregate, identity, {
         type: validationEvent, provider_attempt_id: attemptId,
         downstream_validation_result: validation.status,
-        lifecycle: {
-          downstream_accepted_candidate_ids: downstreamAcceptedCandidateIds,
+        lifecycle: settlesCandidates ? {
+          downstream_accepted_candidate_ids: validation.accepted_candidate_ids,
           downstream_rejected_candidate_ids: validation.rejected_candidate_ids,
-        }, event_id: `${commandId}:validation`, at: now,
+        } : {}, event_id: `${commandId}:validation`, at: now,
       }, validationState);
 
       if (validation.status === 'rejected') {

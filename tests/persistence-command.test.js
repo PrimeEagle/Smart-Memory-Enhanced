@@ -41,6 +41,18 @@ test('a rejected validation outcome cannot produce a durable write', () => {
   })), { code: 'SME_DURABLE_RECORD_VALIDATION_MAPPING_REQUIRED' });
 });
 
+test('rejected candidate identities must be parser-accepted and not simultaneously accepted', () => {
+  for (const [candidate, code] of [
+    ['outside-reply', 'SME_VALIDATION_REJECTION_NOT_PARSER_ACCEPTED'],
+    ['candidate-1', 'SME_VALIDATION_CANDIDATE_DISPOSITION_CONFLICT'],
+  ]) {
+    assert.throws(() => preparePersistenceCommand(command({
+      validation_outcome: { status: 'accepted', accepted_candidate_ids: ['candidate-1'],
+        rejected_candidate_ids: [candidate] },
+    })), { code, candidate_id: candidate });
+  }
+});
+
 test('duplicate durable ids and extraneous mappings fail before mutation', () => {
   assert.throws(() => preparePersistenceCommand(command({
     persistence_outcome: {

@@ -134,7 +134,8 @@ import {
   selectRejectedTaggedFragments,
   summarizeMalformedRecoveryBudget,
 } from './malformed-output-recovery.js';
-import { createSessionCandidateAccounting, repairSessionCandidateShapes } from './session-candidate-utils.js';
+import { createSessionCandidateAccounting, inspectSessionCandidateShape,
+  repairSessionCandidateShapes } from './session-candidate-utils.js';
 import {
   shouldVerifyPersistedPartialSessionRecords,
   verifyPersistedPartialSessionRecords,
@@ -186,10 +187,10 @@ async function verifySessionCandidates(candidates, existing) {
   const dispositions = { malformed_candidate: 0, duplicate_same_pass: 0, duplicate_existing: 0 };
   const rejected = [];
   const filtered = candidates.filter((mem) => {
-    const text = String(mem.content || '').trim();
-    if (text.length < 5 || text.length > 240) {
+    const { content: text, reason_code: shapeReason } = inspectSessionCandidateShape(mem.content);
+    if (shapeReason) {
       dispositions.malformed_candidate++;
-      rejected.push({ candidate: mem, disposition: 'rejected_malformed' });
+      rejected.push({ candidate: mem, disposition: 'rejected_malformed', reason: shapeReason });
       return false;
     }
     const key = `${mem.type}|${text.toLowerCase()}`;
@@ -1560,13 +1561,14 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
       // The extraction reply cannot choose a local association key. The key
       // also has to round-trip through the citation-repair tag grammar.
       candidate._citation_candidate_id = candidateIdentityOf(candidate)
-        ?? `session-candidate-${coverageBase.source_fingerprint}-${index}`;
+        ?? `session-candidate-${lifecycleAttemptId ?? coverageBase.source_fingerprint}-${index}`;
       assignCandidateIdentity(candidate, candidate._citation_candidate_id);
     }
     const parserAcceptedCandidateIds = [...new Set(parsedCandidates
       .map((candidate) => candidate._citation_candidate_id))];
     const shapeRepair = repairSessionCandidateShapes(parsedCandidates, {
       recordScope: lifecycleAttemptId ?? coverageBase.source_fingerprint,
+      sourceMessages,
     });
     candidateAccounting = createSessionCandidateAccounting(parsedCandidates.length, shapeRepair);
     parsedCandidates = shapeRepair.records;
@@ -1858,6 +1860,20 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
       downstream_rejected_candidate_ids: rejectedParserIdsFor((disposition) => disposition.startsWith('rejected_')),
       duplicate_candidate_ids: rejectedParserIdsFor((disposition) => disposition === 'rejected_duplicate'),
     };
+    const parserOutcome = {
+      status: unresolvedPartialFragments > 0 ? 'partial' : 'accepted',
+      accepted_candidate_ids: parserAcceptedCandidateIds,
+      rejected_fragment_ids: rejectedPartialFragments.map((item) => item.fragment_id),
+    };
+    const completionEvidence = {
+      attempt_id: lifecycleAttemptId,
+      raw_response_reference: { retained: true, journal_attempt_id: lifecycleAttemptId },
+      parser_outcome: parserOutcome,
+    };
+    const validationOutcome = (status, accepted = [], reason = null) => ({
+      status, accepted_candidate_ids: accepted,
+      rejected_candidate_ids: rejectionEvidence.downstream_rejected_candidate_ids, reason_code: reason,
+    });
     if (sessionDiagnostics) {
       const postAssociationRejected = repairRejectedAfterAssociation.length;
       const postAssociationReasonCounts = repairRejectedAfterAssociation.reduce((counts, rejected) => {
@@ -1913,10 +1929,8 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
           ledger_transition: { status: 'pending_reconciliation', requested_disposition: 'explicit_no_update' },
         });
         if (pipeline.atomicCompletionEnabled) await pipeline.applyProviderCompletion({
-          attempt_id: lifecycleAttemptId,
-          raw_response_reference: { retained: true, journal_attempt_id: lifecycleAttemptId },
-          parser_outcome: { status: 'accepted', accepted_candidate_ids: parserAcceptedCandidateIds },
-          validation_outcome: { status: 'validated_no_update', accepted_candidate_ids: [] },
+          ...completionEvidence,
+          validation_outcome: validationOutcome('validated_no_update'),
           persistence_outcome: { status: 'not_required', durable_record_ids: [],
             durable_record_candidate_map: {}, source_provenance: {} },
         });
@@ -1941,22 +1955,32 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
         candidate_shape_repair_count: shapeRepair.repaired_count,
         next_eligible_action: 'dispatch_provider_request',
       });
-      await emitLifecycleEvent('recovery_required', {
-        parser_result: unresolvedPartialFragments ? 'partial' : 'accepted',
-        downstream_validation_result: `rejected_${pendingReason}`,
-        persistence_result: 'not_committed', coverage_result: 'pending',
-        exact_reason_code: pendingReason,
-        next_eligible_action: 'dispatch_provider_request',
-        metrics: { downstream_rejected_records: Math.max(1, candidateWorkCount), local_shape_repairs: shapeRepair.repaired_count },
-        lifecycle: rejectionEvidence,
+      if (pipeline.atomicCompletionEnabled) await pipeline.applyProviderCompletion({
+        ...completionEvidence,
+        terminal: false,
+        reason_code: pendingReason,
+        next_action: 'dispatch_provider_request',
+        validation_outcome: validationOutcome('rejected', [], pendingReason),
+        persistence_outcome: { status: 'not_applicable', durable_record_ids: [] },
       });
-      updateCompletionJournal(providerAttempt, {
-        validation: { status: 'rejected', reason_code: pendingReason },
-        persistence: { status: 'not_applicable', durable_record_ids: [], reason_code: pendingReason },
-        manifest_transition: { status: 'rejected', reason_code: pendingReason },
-        ledger_transition: { status: 'pending_reconciliation', requested_disposition: 'pending_recovery' },
-        live_health_transition: { status: 'pending_reconciliation', requested_disposition: 'operationally_paused' },
-      });
+      else {
+        await emitLifecycleEvent('recovery_required', {
+          provider_attempt_id: lifecycleAttemptId,
+          parser_result: parserOutcome.status,
+          downstream_validation_result: `rejected_${pendingReason}`,
+          persistence_result: 'not_committed', coverage_result: 'pending',
+          exact_reason_code: pendingReason,
+          next_eligible_action: 'dispatch_provider_request',
+          metrics: { downstream_rejected_records: Math.max(1, candidateWorkCount), local_shape_repairs: shapeRepair.repaired_count },
+          lifecycle: rejectionEvidence,
+        });
+        updateCompletionJournal(providerAttempt, {
+          parser_accepted_candidate_ids: parserAcceptedCandidateIds,
+          validation_rejected_candidate_ids: rejectionEvidence.downstream_rejected_candidate_ids,
+          validation: { status: 'rejected', reason_code: pendingReason },
+          persistence: { status: 'not_applicable', durable_record_ids: [], reason_code: pendingReason },
+        });
+      }
       recordExtractionCoverage(coverageLedger, {
         ...coverageBase, request_sent: true,
         provider_outcome: 'downstream_validation_pending_recovery',
@@ -1966,12 +1990,13 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
       const pendingError = new Error(`Session extraction requires recovery: ${pendingReason}`);
       pendingError.code = 'SME_DOWNSTREAM_VALIDATION_PENDING';
       pendingError.sme_failure_stage = 'downstream_validation';
-      pendingError.sme_obligation_id = rootObligationId;
+      pendingError.sme_obligation_id = leafObligationId;
       pendingError.sme_reason_code = pendingReason;
       pendingError.sme_operational_pause = true;
       pendingError.sme_request_diagnostics = {
         pause_reason: pendingReason,
         root_obligation_id: rootObligationId,
+        obligation_leaf_id: leafObligationId,
         tier: 'session',
         source_range: { start: range.start, end: range.end, message_count: range.message_count },
         next_eligible_recovery_action: 'dispatch_provider_request',
@@ -2139,26 +2164,18 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
     const durableRecordCandidateMap = Object.fromEntries(newlyAddedMemories
       .filter((memory) => memory.id && candidateIdentityOf(memory))
       .map((memory) => [String(memory.id), candidateIdentityOf(memory)]));
-    const acceptedPersistedParserIds = [...new Set(Object.values(durableRecordCandidateMap))];
+    const validatedParserIds = [...acceptedParserIds];
     const sourceProvenance = { source_indices: sourceMessages
       .map((message) => message.__sme_original_index).filter(Number.isInteger) };
     const persistenceCompletionDetails = {
-      attempt_id: lifecycleAttemptId,
+      ...completionEvidence,
       terminal: unresolvedPartialFragments === 0,
       ...(unresolvedPartialFragments > 0 ? {
         reason_code: 'partial_valid_output_has_unresolved_fragments',
         next_action: 'dispatch_provider_request',
       } : {}),
-      raw_response_reference: { retained: true, journal_attempt_id: lifecycleAttemptId },
-      parser_outcome: {
-        status: unresolvedPartialFragments > 0 ? 'partial' : 'accepted',
-        accepted_candidate_ids: parserAcceptedCandidateIds,
-        rejected_fragment_ids: rejectedPartialFragments.map((item) => item.fragment_id),
-      },
-      validation_outcome: {
-        status: unresolvedPartialFragments > 0 ? 'partial' : 'accepted',
-        accepted_candidate_ids: acceptedPersistedParserIds,
-      },
+      validation_outcome: validationOutcome(unresolvedPartialFragments > 0 ? 'partial' : 'accepted',
+        validatedParserIds),
       persistence_outcome: {
         status: addedRecordIds.length ? 'committed' : 'not_required',
         durable_record_ids: addedRecordIds,
@@ -2226,7 +2243,7 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
     updateCompletionJournal(providerAttempt, {
       parser_accepted_candidate_ids: parserAcceptedCandidateIds,
       validation: { status: 'accepted', accepted_count: incoming.length },
-      validation_accepted_candidate_ids: acceptedPersistedParserIds,
+      validation_accepted_candidate_ids: validatedParserIds,
       validated_record_identities: incoming.map((memory) => ({
         id: memory.id ?? null,
         candidate_id: candidateIdentityOf(memory),

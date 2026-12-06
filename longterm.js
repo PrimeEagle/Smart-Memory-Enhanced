@@ -75,6 +75,8 @@ import {
   PROMPT_KEY_TRIGGERED,
   PROMPT_KEY_RELATIONSHIPS,
   MEMORY_TYPES,
+  LONGTERM_CANDIDATE_MIN_LENGTH,
+  LONGTERM_CANDIDATE_MAX_LENGTH,
   META_KEY,
   MAX_RETIRED_POOL,
   SCHEMA_VERSION,
@@ -217,7 +219,7 @@ async function verifyLongtermCandidates(candidates, existing) {
   // Apply quality filters before embedding - no point embedding entries we'll discard.
   const filtered = candidates.filter((mem) => {
     const text = String(mem.content || '').trim();
-    if (text.length < 8 || text.length > 280) return false;
+    if (text.length < LONGTERM_CANDIDATE_MIN_LENGTH || text.length > LONGTERM_CANDIDATE_MAX_LENGTH) return false;
     const lower = text.toLowerCase();
     if (bannedPhrases.some((p) => lower.includes(p))) return false;
     const key = `${mem.type}|${lower}`;

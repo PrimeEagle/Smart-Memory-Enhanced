@@ -259,8 +259,42 @@ test('representation-only candidate repair requires no provider call', () => {
 test('genuinely invalid single claim remains bounded recovery work', () => {
   const repaired = repairSessionCandidateShapes([{ type: 'detail', content: 'X'.repeat(300), source_message_indices: [2] }]);
   assert.equal(repaired.records.length, 0);
-  assert.equal(repaired.rejected[0].reason_code, 'invalid_candidate_shape');
+  assert.equal(repaired.rejected[0].reason_code, 'content_above_maximum_length');
 });
+
+test('source-backed shape recovery refuses ambiguity, uncited evidence, and weak anchors', () => {
+  const sources = [
+    { mes: 'Ford leaves his coat by the window.' },
+    { mes: 'Ford keeps a copper key in his pocket.' },
+  ];
+  const make = (content, source_message_indices) => ({
+    content, source_message_indices, id: 'original', _citation_candidate_id: 'candidate',
+    candidate_identity: { candidate_id: 'candidate' },
+  });
+  const options = { recordScope: 'reply', sourceMessages: sources };
+  for (const [candidate, expected] of [
+    [make('Ford', [0, 1]), 'source_repair_ambiguous_excerpt'],
+    [make('Ford', []), 'source_repair_no_citations'],
+    [make('Ford', [0, 9]), 'source_repair_invalid_or_excessive_citations'],
+    [make('ford', [0]), 'source_repair_no_specific_anchor'],
+    [make(`${'Long sentence without a break '.repeat(12)}${sources[0].mes}`, [1]), 'source_repair_no_matching_excerpt'],
+  ]) {
+    const result = repairSessionCandidateShapes([candidate], options);
+    assert.equal(result.records.length, 0);
+    assert.equal(result.rejected.length, 1);
+    assert.equal(result.shapeAudit.get('candidate').outcome, expected);
+  }
+  const candidate = make('Ford', [0]);
+  const recovered = repairSessionCandidateShapes([candidate], options);
+  assert.equal(recovered.records[0].content, sources[0].mes);
+  assert.deepEqual(repairedSourceRecord(recovered), repairedSourceRecord(
+    repairSessionCandidateShapes([{ ...candidate, id: 'local-replay-id' }], options)));
+});
+
+function repairedSourceRecord(result) {
+  const { id, content, source_message_indices } = result.records[0];
+  return { id, content, source_message_indices };
+}
 
 test('validated no-update explicitly closes a Session range', () => {
   const ledger = createMemorizeObligationLedger('run');

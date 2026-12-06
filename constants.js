@@ -75,6 +75,12 @@ export const MEMORY_TYPES = ['fact', 'relationship', 'preference', 'event'];
 /** Valid type tags for session memory entries. */
 export const SESSION_TYPES = ['scene', 'revelation', 'development', 'detail'];
 
+// Extraction prompts and downstream validation use the same claim limits.
+export const SESSION_CANDIDATE_MIN_LENGTH = 5;
+export const SESSION_CANDIDATE_MAX_LENGTH = 240;
+export const LONGTERM_CANDIDATE_MIN_LENGTH = 8;
+export const LONGTERM_CANDIDATE_MAX_LENGTH = 280;
+
 /** Top-level key under chatMetadata where all per-chat state is stored. */
 export const META_KEY = 'smartMemoryEnhanced';
 

@@ -9,6 +9,8 @@ const sameSourceRange = (left, right) => left != null && right != null
   && left.start === right.start && left.end === right.end;
 const receiptProjectionKey = (entry) => JSON.stringify([
   entry.ledger_transition, entry.manifest_transition, entry.persistence,
+  entry.parser_result, entry.parser_accepted_candidate_ids, entry.validation,
+  entry.validation_accepted_candidate_ids, entry.validation_rejected_candidate_ids,
   entry.durable_record_candidate_mappings, entry.source_provenance,
   entry.logical_completed_at, entry.downstream_cursor, entry.logical_disposition,
 ]);
@@ -20,9 +22,27 @@ function publishCompletionReceipt(entry, completion, receipt) {
     command_id: receipt.command_id, acknowledged_at: receipt.applied_at,
   };
   entry.ledger_transition = acknowledgement;
+  const parser = completion.parser_outcome;
+  const validation = completion.validation_outcome;
+  const persistence = completion.persistence_outcome;
+  if (parser && completion.transport_status !== 'failed') {
+    entry.parser_accepted_candidate_ids = clone(parser.accepted_candidate_ids);
+    entry.parser_result = { ...entry.parser_result, status: parser.status,
+      accepted_count: parser.accepted_candidate_ids.length,
+      rejected_count: parser.rejected_fragment_ids.length, reason_code: parser.reason_code };
+  }
+  if (validation && completion.transport_status !== 'failed') {
+    entry.validation_accepted_candidate_ids = clone(validation.accepted_candidate_ids);
+    entry.validation_rejected_candidate_ids = clone(validation.rejected_candidate_ids);
+    entry.validation = { ...entry.validation, status: validation.status,
+      accepted_count: validation.accepted_candidate_ids.length,
+      rejected_count: validation.rejected_candidate_ids.length, reason_code: validation.reason_code };
+    if (!terminal && validation.status === 'rejected') {
+      entry.persistence = { ...clone(persistence), reason_code: validation.reason_code };
+    }
+  }
   if (terminal) {
     const noUpdate = receipt.resulting_state === 'explicit_no_update';
-    const persistence = completion.persistence_outcome;
     entry.persistence = { ...entry.persistence, ...clone(persistence),
       status: noUpdate ? 'not_needed' : persistence.status };
     entry.durable_record_candidate_mappings = clone(persistence.durable_record_candidate_map);
@@ -255,15 +275,17 @@ export function recordProviderCompletion(metadata, attempt, patch = {}) {
       ?? (attempt.terminal_outcome && attempt.terminal_outcome !== 'running'
         ? Number(attempt.at ?? now(patch.at)) + Number(attempt.duration_ms ?? 0) : null),
     response_text: patch.response_text ?? prior.response_text ?? null,
-    parser_result: clone(patch.parser_result ?? prior.parser_result ?? null),
-    parser_accepted_candidate_ids: [...new Set((patch.parser_accepted_candidate_ids
+    parser_result: clone((terminalReceipt ? null : patch.parser_result) ?? prior.parser_result ?? null),
+    parser_accepted_candidate_ids: [...new Set(((terminalReceipt ? null : patch.parser_accepted_candidate_ids)
       ?? prior.parser_accepted_candidate_ids ?? []).map(String))],
     validation: { status: 'pending', ...(prior.validation ?? {}),
-      ...(clone(patch.validation) ?? {}) },
+      ...(terminalReceipt ? {} : clone(patch.validation) ?? {}) },
     validated_record_identities: clone(patch.validated_record_identities
       ?? prior.validated_record_identities ?? []),
-    validation_accepted_candidate_ids: [...new Set((patch.validation_accepted_candidate_ids
+    validation_accepted_candidate_ids: [...new Set(((terminalReceipt ? null : patch.validation_accepted_candidate_ids)
       ?? prior.validation_accepted_candidate_ids ?? []).map(String))],
+    validation_rejected_candidate_ids: [...new Set(((terminalReceipt ? null : patch.validation_rejected_candidate_ids)
+      ?? prior.validation_rejected_candidate_ids ?? []).map(String))],
     persistence: { status: 'not_started', durable_record_ids: [],
       ...(prior.persistence ?? {}), ...(terminalReceipt ? {} : clone(patch.persistence) ?? {}) },
     durable_record_candidate_mappings: clone(
@@ -567,6 +589,7 @@ export function exportProviderCompletionJournal(metadata) {
         ?? entry.parser_result?.records?.length ?? 0),
       validated_record_identities: clone(entry.validated_record_identities ?? []),
       validation_accepted_candidate_ids: clone(entry.validation_accepted_candidate_ids ?? []),
+      validation_rejected_candidate_ids: clone(entry.validation_rejected_candidate_ids ?? []),
       validation: clone(entry.validation),
       persistence: clone(entry.persistence), manifest_transition: clone(entry.manifest_transition),
       durable_record_candidate_mappings: clone(entry.durable_record_candidate_mappings ?? {}),

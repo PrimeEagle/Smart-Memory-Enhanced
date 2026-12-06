@@ -1,30 +1,81 @@
 import { candidateIdentityOf } from './candidate-identity.js';
+import { SESSION_CANDIDATE_MIN_LENGTH, SESSION_CANDIDATE_MAX_LENGTH } from './constants.js';
+
+const normalizeContent = (value) => String(value ?? '').replace(/\s+/g, ' ').trim();
+const sentenceUnits = (text) => text.split(/(?<=[.!?])\s+(?=[\p{Lu}\p{N}“"])/u);
+const wordCharacter = /[\p{L}\p{N}]/u;
+const SOURCE_REPAIR_MAX_CITATIONS = 8;
+const SOURCE_REPAIR_MAX_MESSAGE_LENGTH = 16000;
+
+export function inspectSessionCandidateShape(value, maximumLength = SESSION_CANDIDATE_MAX_LENGTH) {
+  const content = normalizeContent(value);
+  const reason_code = content.length < SESSION_CANDIDATE_MIN_LENGTH ? 'content_below_minimum_length'
+    : content.length > maximumLength ? 'content_above_maximum_length' : null;
+  return { content, reason_code, normalized_length: content.length, maximum_length: maximumLength };
+}
+
+function containsPhrase(text, phrase) {
+  const haystack = text.toLowerCase();
+  const needle = phrase.toLowerCase();
+  for (let match = haystack.indexOf(needle); match !== -1; match = haystack.indexOf(needle, match + 1)) {
+    if (!wordCharacter.test(haystack[match - 1] ?? '') && !wordCharacter.test(haystack[match + needle.length] ?? '')) return true;
+  }
+  return false;
+}
+
+// Extract, don't rewrite: select one complete excerpt that is independently
+// present in the candidate's own cited sources. Never widen the source set.
+function recoverFromCitedSource(candidate, shape, sources) {
+  const indices = [...new Set(candidate.source_message_indices ?? [])];
+  if (!indices.length) return { reason_code: 'source_repair_no_citations' };
+  if (indices.length > SOURCE_REPAIR_MAX_CITATIONS
+    || indices.some((index) => !Number.isInteger(index) || !sources[index]?.mes)) {
+    return { reason_code: 'source_repair_invalid_or_excessive_citations' };
+  }
+  const short = shape.reason_code === 'content_below_minimum_length';
+  if (short && !/^\p{Lu}[\p{L}\p{N}]{3,}$/u.test(shape.content)) {
+    return { reason_code: 'source_repair_no_specific_anchor' };
+  }
+  const matches = new Map();
+  for (const index of indices) {
+    const source = String(sources[index].mes);
+    if (source.length > SOURCE_REPAIR_MAX_MESSAGE_LENGTH) return { reason_code: 'source_repair_input_limit' };
+    for (const sentence of sentenceUnits(normalizeContent(source))) {
+      if (inspectSessionCandidateShape(sentence, shape.maximum_length).reason_code) continue;
+      // A short named fragment needs a complete source statement. A long
+      // candidate needs a verbatim excerpt in both the candidate and source.
+      if (short ? !containsPhrase(sentence, shape.content)
+        : sentence.split(' ').length < 3 || !containsPhrase(shape.content, sentence)) continue;
+      const key = sentence.toLowerCase();
+      if (!matches.has(key)) matches.set(key, { content: sentence, source_indices: [] });
+      matches.get(key).source_indices.push(index);
+    }
+  }
+  if (matches.size !== 1) return { reason_code: matches.size
+    ? 'source_repair_ambiguous_excerpt' : 'source_repair_no_matching_excerpt' };
+  return { ...matches.values().next().value, reason_code: 'source_excerpt_recovered' };
+}
 
 /**
- * Split representation, not evidence: every part keeps the parser identity
- * but gets its own citation work key and durable storage ID. The scope is
- * the producing attempt, which stays the same on journal replay.
+ * Repair only invalid representation: lossless splits or verbatim evidence
+ * excerpts keep the parser identity but gain stable derived storage keys.
  */
-export function repairSessionCandidateShapes(candidates = [], { maximumLength = 240, recordScope } = {}) {
+export function repairSessionCandidateShapes(candidates = [], {
+  maximumLength = SESSION_CANDIDATE_MAX_LENGTH, recordScope, sourceMessages = [],
+} = {}) {
   const records = [];
   const rejected = [];
+  const shapeAudit = new Map();
   let repairedCount = 0;
   for (const candidate of candidates ?? []) {
-    const content = String(candidate?.content ?? '').replace(/\s+/g, ' ').trim();
-    if (content.length >= 5 && content.length <= maximumLength) {
+    const shape = inspectSessionCandidateShape(candidate?.content, maximumLength);
+    const { content } = shape;
+    if (!shape.reason_code) {
       records.push(content === candidate.content ? candidate : { ...candidate, content });
       if (content !== candidate.content) repairedCount++;
       continue;
     }
-    if (content.length <= maximumLength) {
-      rejected.push({ candidate, reason_code: 'invalid_candidate_shape' });
-      continue;
-    }
-    const sentences = content.match(/[^.!?]+(?:[.!?]+|$)/g)?.map((part) => part.trim()).filter(Boolean) ?? [];
-    if (sentences.length < 2 || sentences.some((part) => part.length > maximumLength || part.length < 5)) {
-      rejected.push({ candidate, reason_code: 'invalid_candidate_shape' });
-      continue;
-    }
+    const sentences = sentenceUnits(content);
     const parts = [];
     let current = '';
     for (const sentence of sentences) {
@@ -36,23 +87,32 @@ export function repairSessionCandidateShapes(candidates = [], { maximumLength = 
       }
     }
     if (current) parts.push(current);
-    if (!parts.length || parts.some((part) => part.length < 5 || part.length > maximumLength)) {
-      rejected.push({ candidate, reason_code: 'invalid_candidate_shape' });
+    const split = parts.length > 1 && parts.every((part) => !inspectSessionCandidateShape(part, maximumLength).reason_code);
+    const recovery = split ? null : recoverFromCitedSource(candidate, shape, sourceMessages);
+    const audit = { reason_code: shape.reason_code, normalized_length: shape.normalized_length,
+      minimum_length: SESSION_CANDIDATE_MIN_LENGTH, maximum_length: maximumLength,
+      outcome: split ? 'lossless_sentence_split' : recovery.reason_code };
+    if (!split && recovery.content == null) {
+      rejected.push({ candidate, reason_code: shape.reason_code });
+      shapeAudit.set(candidate._citation_candidate_id, audit);
       continue;
     }
     const parserId = candidateIdentityOf(candidate);
-    if (!parserId || !recordScope) throw new TypeError('Session shape splitting requires parser identity and record scope.');
-    records.push(...parts.map((part, index) => {
-      const workId = `${parserId}-part-${index + 1}`;
+    if (!parserId || !recordScope) throw new TypeError('Session shape repair requires parser identity and record scope.');
+    const recoveredParts = split ? parts : [recovery.content];
+    records.push(...recoveredParts.map((part, index) => {
+      const workId = split ? `${parserId}-part-${index + 1}` : `${parserId}-source-excerpt`;
+      shapeAudit.set(workId, audit);
       return {
         ...candidate, content: part,
         id: `session-part:${encodeURIComponent(recordScope)}:${workId}`,
         _citation_candidate_id: workId,
+        ...(!split ? { source_message_indices: [...new Set(recovery.source_indices)], _raw_entity_names: [] } : {}),
       };
     }));
     repairedCount++;
   }
-  return { records, rejected, repaired_count: repairedCount };
+  return { records, rejected, repaired_count: repairedCount, shapeAudit };
 }
 
 const dispositionKey = {
@@ -64,7 +124,7 @@ const dispositionKey = {
 };
 
 /** Work units have their own keys; several can share one parser candidate. */
-export function createSessionCandidateAccounting(parserCount, { records, rejected }) {
+export function createSessionCandidateAccounting(parserCount, { records, rejected, shapeAudit }) {
   const units = new Map();
   const workCount = records.length + rejected.length;
   const usable = new Set(records);
@@ -165,6 +225,7 @@ export function createSessionCandidateAccounting(parserCount, { records, rejecte
         pipeline.candidate_terminal_records.push({
           candidate_id: unit.candidate_id, parser_candidate_id: unit.parser_candidate_id,
           terminal_disposition: disposition, reason, repair_disposition: repair,
+          shape: shapeAudit?.get(unit.candidate_id) ?? null,
           citation_mapping_strategy: diagnostics.provenanceMapping?.mapping_strategy ?? 'unknown',
         });
       }

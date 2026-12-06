@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.112] - 2026-12-06
+
+- Fixed a Memorize Chat Resume blocker when every Session candidate in a reply was rejected. Parser evidence, validation outcomes, and the next recovery action now commit together, without replaying completed Long-Term work.
+- Session replies keep distinct candidate identities across provider retries. Duplicate-only replies and failed saves no longer claim downstream acceptance that hasn't been settled.
+- Malformed Session candidates can be repaired locally from a single unambiguous excerpt in their cited messages, without re-extracting valid or duplicate items. Diagnostics report the length, rejection reason, and repair result without exposing the text.
+- Session and Long-Term extraction prompts now state the same claim lengths enforced by validation. Added integration tests for rejected replies, save and reload, safe Resume, and diagnostic export.
+
 ## [0.9.111] - 2026-12-02
 
 - Fixed false Session accounting warnings after a partial citation repair. Candidates still missing citations are counted as rejected, and the summary and detailed export use the same per-candidate outcomes.

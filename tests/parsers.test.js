@@ -1,5 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { buildExtractionPrompt, buildSessionExtractionPrompt } from '../prompts.js';
+import { SESSION_CANDIDATE_MIN_LENGTH, SESSION_CANDIDATE_MAX_LENGTH,
+  LONGTERM_CANDIDATE_MIN_LENGTH, LONGTERM_CANDIDATE_MAX_LENGTH } from '../constants.js';
+import { inspectSessionCandidateShape } from '../session-candidate-utils.js';
 import {
   analyzeTaggedMemoryOutput,
   analyzeBracketModifiers,
@@ -20,6 +24,16 @@ import {
 } from '../parsers.js';
 
 const parseContradictions = (text) => parseContinuityVerdict(text).contradictions;
+
+test('extraction prompts disclose the same claim bounds used by validation', () => {
+  assert.ok(buildSessionExtractionPrompt('Excerpt', '').includes(
+    `${SESSION_CANDIDATE_MIN_LENGTH}–${SESSION_CANDIDATE_MAX_LENGTH} characters`));
+  assert.ok(buildExtractionPrompt('Excerpt', '').includes(
+    `${LONGTERM_CANDIDATE_MIN_LENGTH}–${LONGTERM_CANDIDATE_MAX_LENGTH} characters`));
+  assert.equal(inspectSessionCandidateShape('x'.repeat(SESSION_CANDIDATE_MAX_LENGTH)).reason_code, null);
+  assert.equal(inspectSessionCandidateShape('x'.repeat(SESSION_CANDIDATE_MAX_LENGTH + 1)).reason_code,
+    'content_above_maximum_length');
+});
 
 test('tagged lexical analysis and authoritative parsers agree exactly', () => {
   const longterm = '[fact:2:permanent:sources=1] A fully supported fact.\n[unknown] rejected fragment';
