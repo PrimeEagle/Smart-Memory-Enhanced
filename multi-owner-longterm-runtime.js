@@ -485,11 +485,12 @@ export async function extractAndStoreMultiOwnerMemories(
   const persistenceCompletionDetails = {
     attempt_id: attempt?.attempt_id, terminal: !needsRecovery,
     raw_response_reference: { retained: true, journal_attempt_id: attempt?.attempt_id },
+    owner_coverage: ownerCoverage,
     parser_outcome: { status: explicitNoUpdate ? 'explicit_none'
       : needsRecovery ? 'partial' : 'accepted',
     accepted_candidate_ids: candidateIds,
-    rejected_fragment_ids: partition.rejected.map((item) =>
-      `owner-record:${item.record_index ?? 'unknown'}:${item.reason_code}`) },
+    rejected_fragment_ids: needsRecovery ? partition.rejected.map((item) =>
+      `owner-record:${attempt?.attempt_id}:${item.record_index ?? 'unknown'}:${item.reason_code}`) : [] },
     validation_outcome: { status: explicitNoUpdate ? 'validated_no_update'
       : needsRecovery ? 'partial' : 'accepted', accepted_candidate_ids: candidateIds },
     persistence_outcome: { status: explicitNoUpdate ? 'not_required' : 'committed',
@@ -500,7 +501,7 @@ export async function extractAndStoreMultiOwnerMemories(
       recovery_stage: 'missing_owner_coverage_recovery', protocol: request.protocol,
       owner_coverage: ownerCoverage,
       rejected_fragment_ids: partition.rejected.map((item) =>
-        `owner-record:${item.record_index ?? 'unknown'}:${item.reason_code}`),
+        `owner-record:${attempt?.attempt_id}:${item.record_index ?? 'unknown'}:${item.reason_code}`),
       durable_record_ids: allDurableIds, durable_record_candidate_map: allCandidateMap,
     }, reason_code: 'missing_owner_coverage_recovery',
     next_action: 'recover_missing_owner_coverage' } : {}),
@@ -583,6 +584,8 @@ export async function extractAndStoreMultiOwnerMemories(
         await pipeline.applyProviderCompletion({
           ...persistenceCompletionDetails,
           terminal: false,
+          owner_coverage: null,
+          recovery_capsule: null,
           persistence_outcome: {
             status: locallyDurableIds.length ? 'committed' : 'rejected',
             durable_record_ids: locallyDurableIds,
@@ -601,6 +604,16 @@ export async function extractAndStoreMultiOwnerMemories(
       throw fail(error);
   }
   const ownerResults = Object.freeze(Object.fromEntries(receiptEntries));
+  const verifiedCoverage = projectMultiOwnerCoverage({
+    required_owners: requiredOwners, partitions: partition.partitions,
+    no_update_owners: partition.no_update_owners, rejected: partition.rejected,
+    owner_results: ownerResults, prior: options.priorOwnerCoverage,
+  });
+  if (JSON.stringify(verifiedCoverage) !== JSON.stringify(ownerCoverage)) {
+    throw fail(Object.assign(new Error('Owner persistence receipts do not match the planned coverage.'), {
+      code: 'SME_OWNER_COVERAGE_RECEIPT_MISMATCH', sme_origin: 'internal_invariant',
+    }));
+  }
   finishProviderAttempt(metadata, attempt, {
     terminal_outcome: needsRecovery ? 'partial_valid_output' : 'completed',
     recoverable: needsRecovery, accepted_record_count: partition.accepted_record_count,
@@ -629,7 +642,7 @@ export async function extractAndStoreMultiOwnerMemories(
   await execution.hooks.provider_completion_journal_updated(journalEntry, {
     await_point: 'canonical_persistence', progress: true,
   });
-  await pipeline.applyProviderCompletion(persistenceCompletionDetails);
+  await pipeline.applyProviderCompletion({ ...persistenceCompletionDetails, owner_coverage: verifiedCoverage });
   if (needsRecovery) {
     healthFinish({ terminal_health: 'automatic_recovery_pending',
       provider_outcome: 'partial_multi_owner_contract',
@@ -638,7 +651,7 @@ export async function extractAndStoreMultiOwnerMemories(
     return createMemorizeTierOutcome({ kind: 'partial_recoverable',
       reason_code: 'missing_owner_coverage_recovery',
       next_action: 'recover_missing_owner_coverage', provider_call_required: true,
-      recovery_dimension: `missing-owner-pass:${recoveryAttempt}:${
+      recovery_dimension: `missing-owner-subset:${
         ownerCoverage.owners_requiring_recovery.join('|')}`,
       accepted_owners: ownerCoverage.owners_with_accepted_records,
       explicit_no_update_owners: ownerCoverage.owners_with_explicit_no_update,

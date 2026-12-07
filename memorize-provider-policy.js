@@ -54,6 +54,20 @@ export function recordMemorizeProviderOutcome(profileValue, outcome = {}) {
 
 export const MEMORIZE_PROVIDER_POLICY_REVISION = 2;
 
+/** Count physical dispatches, not allocations or controller Resume clicks. */
+export function countMemorizeLeafTransmissions(obligation, providerAudit, leafId = obligation?.obligation_id,
+  logicalRunId = obligation?.logical_run_id) {
+  if (!leafId) return 0;
+  const ids = new Set(obligation?.budget_state?.transmitted_attempt_ids ?? []);
+  for (const attempt of providerAudit?.recent_attempts ?? []) {
+    if (attempt.attempt_id && attempt.transmission_started === true
+      && (attempt.child_obligation_id ?? attempt.logical_obligation_id) === leafId
+      && (!logicalRunId || !(attempt.logical_run_id ?? providerAudit.run_id)
+        || (attempt.logical_run_id ?? providerAudit.run_id) === logicalRunId)) ids.add(attempt.attempt_id);
+  }
+  return ids.size;
+}
+
 export function assessMemorizeProviderDispatch(profileValue, input = {}) {
   const profile = createMemorizeProviderProfile(profileValue);
   const leafAttemptCount = Number(input.leaf_attempt_count) || 0;

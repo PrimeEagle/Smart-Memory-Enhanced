@@ -6,6 +6,7 @@ import { resumeNoProgressBlockIsCurrent, snapshotMemorizeResumeProgress }
   from './memorize-resume-progress.js';
 import { projectMemorizeKernelStatus } from './memorize-execution-kernel.js';
 import { hasSessionActionHandler } from './session-action-controller.js';
+import { assessMemorizeProviderDispatch, countMemorizeLeafTransmissions } from './memorize-provider-policy.js';
 
 /** Only unfinished, plan-driven Short-Term work needs the specialized preflight. */
 function requiresShortTermRecovery(finalization) {
@@ -118,7 +119,7 @@ export function deriveMemorizeRecoveryAuthority(input = {}) {
     reason_code: 'orphaned_provider_attempt_requires_repair',
     evidence: { attempt_ids: orphanedRunning.map((item) => item.attempt_id) },
   });
-  if (stageEligibility?.blocked) blockers.push({
+  if (stageEligibility?.blocked && getMemorizeActionContract(exactAction)?.provider_call_required) blockers.push({
     reason_code: stageEligibility.reason_code,
     evidence: { attempted_stages: stageEligibility.attempted_stages,
       exhausted_stages: stageEligibility.exhausted_stages },
@@ -136,6 +137,20 @@ export function deriveMemorizeRecoveryAuthority(input = {}) {
     reason_code: kernelStatus.exact_blocker ?? 'no_executable_canonical_action', evidence: null,
   });
   const actionContract = getMemorizeActionContract(exactAction);
+  let providerBudgetExhausted = false;
+  if (pending && actionContract?.provider_call_required) {
+    const leafAttemptCount = countMemorizeLeafTransmissions(pending, providerAudit);
+    const policy = assessMemorizeProviderDispatch(checkpoint?.run_manifest?.provider_profile, {
+      leaf_attempt_count: leafAttemptCount,
+    });
+    if (!policy.allowed) {
+      providerBudgetExhausted = true;
+      blockers.unshift({
+        reason_code: policy.reason_code,
+        evidence: { leaf_attempt_count: leafAttemptCount, maximum_transmissions: policy.maximum_transmissions },
+      });
+    }
+  }
   const missingSessionHandler = pending?.tier === 'session' && exactAction && !hasSessionActionHandler(exactAction);
   if (missingSessionHandler) {
     blockers.push({ reason_code: 'canonical_action_has_no_handler', evidence: { action: exactAction, tier: 'session' } });
@@ -162,7 +177,7 @@ export function deriveMemorizeRecoveryAuthority(input = {}) {
     state,
     pending_obligation: pending,
     exact_recovery_stage: stageEligibility?.eligible_action ?? pending?.recovery_stage ?? null,
-    next_executable_action: missingSessionHandler ? null : exactAction,
+    next_executable_action: missingSessionHandler || providerBudgetExhausted ? null : exactAction,
     resume_eligible: eligible,
     resume_blockers: blockers,
     provider_call_permitted: providerCallPermitted,

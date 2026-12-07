@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.113] - 2026-12-07
+
+- Memorize Chat now resumes Long-Term recovery for only the owners still needing a result, without re-requesting or rewriting completed owners.
+- A saved record or a verified no-update result for every required owner now closes earlier malformed fragments in the same commit. Session recovery also records the exact fragments it resolved.
+- Resume and provider dispatch now enforce the same durable request limit. Reloading cannot reset the limit, and local journal replay remains available when no provider call is needed.
+- Added integration coverage for owner recovery after save and reload, verified no-update results, and exhausted request budgets.
+
 ## [0.9.112] - 2026-12-06
 
 - Fixed a Memorize Chat Resume blocker when every Session candidate in a reply was rejected. Parser evidence, validation outcomes, and the next recovery action now commit together, without replaying completed Long-Term work.

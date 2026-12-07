@@ -93,6 +93,12 @@ export function assessMemorizeRecoveryCapsule(capsule = null) {
   });
 }
 
+/** The capsule refines a provider action; it cannot replace a local action. */
+export function selectMemorizeRecoveryAction(action, capsule) {
+  if (action && !['dispatch_provider_request', 'recover_missing_owner_coverage'].includes(action)) return null;
+  return capsule ? assessMemorizeRecoveryCapsule(capsule) : null;
+}
+
 /**
  * Resolve source-backed regeneration without retaining private provider text.
  * The caller owns source loading; this function verifies identity and returns

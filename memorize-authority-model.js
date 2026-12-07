@@ -123,6 +123,7 @@ export function getAuthoritativeTierRangeStatus(ledgerValue, tier, rangeValue) {
     enabled: true,
     applicable: true,
     safely_committed: pending.length === 0,
+    obligation_id: actionable?.obligation_id ?? pending[0]?.obligation_id ?? null,
     terminal_outcome: pending.length === 0 ? 'safely_committed' : 'pending',
     current_state: actionable?.current_state ?? pending[0]?.current_state
       ?? group.obligations[0]?.current_state ?? null,

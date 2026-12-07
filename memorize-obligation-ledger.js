@@ -636,6 +636,10 @@ export function applyMemorizeLifecycleEvent(ledgerValue, identity = {}, event = 
         });
       result = transitionForSemanticEvent(ledger, identity, event, 'provider_running', {
         ...details, exact_reason_code: 'provider_request_in_progress',
+        budget_state: { ...details.budget_state,
+          transmitted_attempt_ids: [...new Set([
+            ...(existing.budget_state?.transmitted_attempt_ids ?? []), event.provider_attempt_id,
+          ])] },
       });
       break;
     case 'provider_response_received':

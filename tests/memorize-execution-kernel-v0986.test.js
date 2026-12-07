@@ -119,6 +119,28 @@ test('durable action receipts enforce run and leaf identity and replay idempoten
     obligation_id: 'missing' }).reason_code, 'unknown_obligation_leaf');
 });
 
+test('fragment settlement requires the exact open fragment and commits with the recovery write', () => {
+  const id = 'session:0-19';
+  const registered = register(createMemorizeExecutionAggregate(RUN), { id, start: 0, end: 19 });
+  const first = applyProviderCompletion(registered, completeCommand({
+    id, start: 0, end: 19, rejected: ['fragment:open'], terminal: false,
+  })).aggregate;
+  const recovered = completeCommand({ id, start: 0, end: 19, command: 'recovery-completion',
+    attempt: 'recovery-attempt', record: 'recovery-record', candidate: 'recovery-candidate' });
+  const invalid = applyProviderCompletion(first, { ...recovered,
+    fragment_resolution: { recovered_fragment_ids: ['fragment:unrelated'] } });
+  assert.equal(invalid.status, 'rejected');
+  assert.equal(invalid.aggregate, first);
+  assert.equal(invalid.reason_code, 'fragment_resolution_requires_exact_open_fragment_evidence');
+  const result = applyProviderCompletion(first, { ...recovered,
+    fragment_resolution: { recovered_fragment_ids: ['fragment:open'] } });
+  const leaf = result.aggregate.obligations[id];
+  assert.equal(leaf.checkpoint_eligible, true);
+  assert.deepEqual(leaf.lifecycle.unresolved_fragment_ids, []);
+  assert.deepEqual(leaf.lifecycle.recovered_fragment_ids, ['fragment:open']);
+  assert.equal(validateMemorizeExecutionAggregate(result.aggregate).valid, true);
+});
+
 test('redacted v0.9.85 fixture characterizes all five failures and both leaf identity violations', async () => {
   const fixture = JSON.parse(await readFile(new URL('./fixtures/v0985-execution-kernel-failures.json', import.meta.url)));
   assert.equal(fixture.errors.length, 5);

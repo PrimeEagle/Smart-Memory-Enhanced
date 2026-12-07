@@ -1439,6 +1439,11 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
             attempt_id: lifecycleAttemptId,
             parser_outcome: { status: 'explicit_none', accepted_candidate_ids: [] },
             validation_outcome: { status: 'validated_no_update', accepted_candidate_ids: [] },
+            fragment_resolution: {
+              explicit_no_update_fragment_ids: (recovery.no_update_fragment_ids
+                ?? automaticFragmentRecovery?.fragment_ids ?? [])
+                .filter((id) => canonicalUnresolvedFragmentIds.includes(id)),
+            },
             persistence_outcome: { status: 'not_required', durable_record_ids: [],
               durable_record_candidate_map: {}, source_provenance: {} },
           });
@@ -2176,6 +2181,12 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
       } : {}),
       validation_outcome: validationOutcome(unresolvedPartialFragments > 0 ? 'partial' : 'accepted',
         validatedParserIds),
+      fragment_resolution: {
+        recovered_fragment_ids: addedRecordIds.length ? recoveredRecordFragmentIds.filter((id) =>
+          canonicalUnresolvedFragmentIds.includes(id) && !recoveredNoUpdateFragmentIds.includes(id)) : [],
+        explicit_no_update_fragment_ids: recoveredNoUpdateFragmentIds
+          .filter((id) => canonicalUnresolvedFragmentIds.includes(id)),
+      },
       persistence_outcome: {
         status: addedRecordIds.length ? 'committed' : 'not_required',
         durable_record_ids: addedRecordIds,
@@ -2227,6 +2238,7 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
       await pipeline.applyProviderCompletion({
         ...persistenceCompletionDetails,
         terminal: false,
+        fragment_resolution: null,
         persistence_outcome: { status: 'rejected', durable_record_ids: [],
           durable_record_candidate_map: {}, source_provenance: {} },
         reason_code: 'local_persistence_replay_required',

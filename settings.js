@@ -123,6 +123,7 @@ import {
 } from './catchup-transaction.js';
 import { finalizeMemorizeController } from './memorize-controller-finalizer.js';
 import { deriveMemorizeRecoveryAuthority } from './memorize-recovery-authority.js';
+import { selectMemorizeRecoveryAction } from './memorize-recovery-capsule.js';
 import { deriveMemorizeResumeProgress, snapshotMemorizeResumeProgress }
   from './memorize-resume-progress.js';
 import {
@@ -295,8 +296,8 @@ import {
 } from './shortterm-recovery-utils.js';
 
 const SME_BUILD_IDENTITY = Object.freeze({
-  extension_version: '0.9.112',
-  build_fingerprint: 'sme-v0.9.112-session-shape-recovery-r1',
+  extension_version: '0.9.113',
+  build_fingerprint: 'sme-v0.9.113-owner-coverage-resume-r1',
   recovery_schema_version: SHORTTERM_RECOVERY_SCHEMA_VERSION,
   loaded_module_schema_versions: Object.freeze({
     shortterm_recovery: SHORTTERM_RECOVERY_SCHEMA_VERSION,
@@ -6379,8 +6380,9 @@ export function bindSettingsUI(ctrl) {
 
         if (replayLongterm) {
           let activeOwnerCoverage = priorLongtermCapsule?.owner_coverage ?? null;
-          const initialLongtermAction = priorLongtermObligation?.next_eligible_action
-            ?? 'dispatch_provider_request';
+          const storedLongtermAction = priorLongtermObligation?.next_eligible_action;
+          const initialLongtermAction = selectMemorizeRecoveryAction(storedLongtermAction, priorLongtermCapsule)
+            ?.next_action ?? storedLongtermAction ?? 'dispatch_provider_request';
           const longtermScheduler = createMemorizeRecoveryScheduler();
           const longtermSchedule = await longtermScheduler.runOutcomes({
             maximum_attempts: Math.max(1, Number(settings.provider_max_retries ?? 5) + 1),
@@ -6482,7 +6484,7 @@ export function bindSettingsUI(ctrl) {
                 consumed_requests: longtermSchedule.attempts_used,
                 remaining_requests: Math.max(0,
                   longtermSchedule.maximum_attempts - longtermSchedule.attempts_used),
-                provider_call_required: true,
+                provider_call_required: longtermSchedule.outcome?.provider_call_required === true,
               },
             };
             recordCatchUpOperationalPause('Long-Term recovery paused', pauseSignal, 'long-term');

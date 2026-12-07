@@ -1,5 +1,5 @@
 import { beginProviderAttempt, markProviderAttemptDispatched } from './provider-attempt-audit.js';
-import { assessMemorizeProviderDispatch, createMemorizeProviderProfile }
+import { assessMemorizeProviderDispatch, countMemorizeLeafTransmissions, createMemorizeProviderProfile }
   from './memorize-provider-policy.js';
 import { acknowledgeJournalTransition, createMemorizeLifecycleIdentity,
   coordinateProviderEvidenceIngress, requireAppliedLifecycleResult }
@@ -252,8 +252,9 @@ export function createMemorizeTierPipeline(input) {
     const attempts = (metadata?.live_memory_health?.provider_attempt_audit?.recent_attempts ?? [])
       .filter((attempt) => !activeRunId || !attempt.logical_run_id
         || attempt.logical_run_id === activeRunId);
-    const leafAttemptCount = attempts.filter((attempt) =>
-      (attempt.child_obligation_id ?? attempt.logical_obligation_id) === leafObligationId).length;
+    const leafAttemptCount = countMemorizeLeafTransmissions(
+      metadata?.catch_up_checkpoint?.run_manifest?.obligation_ledger?.obligations?.[leafObligationId],
+      metadata?.live_memory_health?.provider_attempt_audit, leafObligationId, lifecycleIdentity.logical_run_id);
     const logicalIds = new Set(attempts.map((attempt) => attempt.logical_obligation_id).filter(Boolean));
     logicalIds.add(rootObligationId);
     const persistedProfile = metadata?.catch_up_checkpoint?.run_manifest?.provider_profile;
@@ -273,7 +274,7 @@ export function createMemorizeTierPipeline(input) {
       safe_boundary: false,
       projected_request_count: 1,
     });
-    if (requestKind !== 'original' && !policy.allowed) {
+    if (!policy.allowed) {
       const error = new Error('The bounded provider-attempt policy stopped another recovery transmission.');
       error.code = 'SME_PROVIDER_ATTEMPT_BUDGET_EXHAUSTED';
       error.sme_operational_pause = true;
@@ -282,6 +283,7 @@ export function createMemorizeTierPipeline(input) {
       error.sme_request_diagnostics = {
         ...policy, root_obligation_id: rootObligationId,
         leaf_obligation_id: leafObligationId, provider_call_required: false,
+        next_eligible_action: execution.provider.selected_recovery_action ?? 'dispatch_provider_request',
       };
       throw error;
     }

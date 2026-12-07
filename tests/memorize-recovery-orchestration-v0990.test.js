@@ -35,6 +35,22 @@ test('canonical scheduler automatically selects the exact missing-owner subset',
   assert.notEqual(decision.next_action, 'recover_unresolved_partial_output_fragments');
 });
 
+test('an owner with both durable records and rejected output still requires exact recovery', () => {
+  const first = projectMultiOwnerCoverage({ required_owners: ['A', 'B'],
+    partitions: { A: [{ content: 'Grounded record' }] },
+    no_update_owners: ['B'], rejected: [{ owner: 'A' }],
+    owner_results: { A: { status: 'committed' }, B: { status: 'verified_no_update' } },
+  });
+  assert.deepEqual(first.owners_durably_persisted, ['A', 'B']);
+  assert.deepEqual(first.owners_requiring_recovery, ['A']);
+  const empty = projectMultiOwnerCoverage({ prior: first, owner_results: {} });
+  assert.deepEqual(empty.owners_requiring_recovery, ['A']);
+  assert.equal(empty.complete, false);
+  const final = projectMultiOwnerCoverage({ prior: first, no_update_owners: ['A'],
+    owner_results: { A: { status: 'verified_no_update' } } });
+  assert.equal(final.complete, true);
+});
+
 test('progressive owner recovery shrinks monotonically and commits without manual Resume', async () => {
   const requested = [];
   const persisted = [];

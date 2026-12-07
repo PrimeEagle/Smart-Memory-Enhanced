@@ -6,11 +6,12 @@ import {
   projectMemorizeObligationLedger,
 } from './memorize-obligation-ledger.js';
 import {
-  assessMemorizeRecoveryCapsule,
+  selectMemorizeRecoveryAction,
   createMemorizeRecoveryCapsule,
 } from './memorize-recovery-capsule.js';
 import { preparePersistenceCommand, providerCompletionIdentity }
   from './persistence-command.js';
+import { hasVerifiedMultiOwnerCoverage } from './multi-owner-coverage.js';
 import { assertSerializableDomain, cloneSerializableDomain } from './serializable-domain.js';
 
 export const MEMORIZE_EXECUTION_KERNEL_VERSION = 3;
@@ -234,6 +235,32 @@ export function applyProviderCompletion(aggregateValue, command, now = Date.now(
   const parser = command.parser_outcome;
   const validation = command.validation_outcome;
   const persistence = command.persistence_outcome;
+  const priorCapsule = kernel.recovery_capsules[leafId];
+  const openFragments = new Set(obligation.lifecycle?.unresolved_fragment_ids ?? []);
+  const fragmentResolution = {};
+  if (command.owner_coverage && command.terminal !== false) {
+    if (identity.tier !== 'longterm' || identity.owner !== '@multi-owner'
+      || parser.rejected_fragment_ids.length > 0
+      || !hasVerifiedMultiOwnerCoverage(command.owner_coverage, priorCapsule?.owner_coverage?.required_owners)) {
+      return Object.freeze({ status: 'rejected', mutated: false, aggregate: aggregateValue,
+        reason_code: 'multi_owner_completion_without_verified_owner_coverage' });
+    }
+    // The full owner's source window was re-evaluated, with a durable result
+    // for each required owner. It supersedes earlier malformed owner rows.
+    fragmentResolution[validation.status === 'validated_no_update'
+      ? 'explicit_no_update_fragment_ids' : 'recovered_fragment_ids'] = [...openFragments];
+  } else if (command.fragment_resolution) {
+    const recovered = [...new Set(command.fragment_resolution.recovered_fragment_ids ?? [])];
+    const noUpdate = [...new Set(command.fragment_resolution.explicit_no_update_fragment_ids ?? [])];
+    const distinct = new Set([...recovered, ...noUpdate]);
+    if (distinct.size !== recovered.length + noUpdate.length
+      || [...distinct].some((id) => !openFragments.has(id))) {
+      return Object.freeze({ status: 'rejected', mutated: false, aggregate: aggregateValue,
+        reason_code: 'fragment_resolution_requires_exact_open_fragment_evidence' });
+    }
+    fragmentResolution.recovered_fragment_ids = recovered;
+    fragmentResolution.explicit_no_update_fragment_ids = noUpdate;
+  }
   const attempt = kernel.attempts[attemptId] = {
     ...(existingAttempt ?? {}), attempt_id: attemptId, obligation_leaf_id: leafId,
     root_obligation_id: identity.root_obligation_id, logical_run_id: logicalRunId,
@@ -304,10 +331,10 @@ export function applyProviderCompletion(aggregateValue, command, now = Date.now(
       applyRequiredEvent(aggregate, identity, {
         type: validationEvent, provider_attempt_id: attemptId,
         downstream_validation_result: validation.status,
-        lifecycle: settlesCandidates ? {
+        lifecycle: { ...fragmentResolution, ...(settlesCandidates ? {
           downstream_accepted_candidate_ids: validation.accepted_candidate_ids,
           downstream_rejected_candidate_ids: validation.rejected_candidate_ids,
-        } : {}, event_id: `${commandId}:validation`, at: now,
+        } : {}) }, event_id: `${commandId}:validation`, at: now,
       }, validationState);
 
       if (validation.status === 'rejected') {
@@ -386,6 +413,9 @@ export function applyProviderCompletion(aggregateValue, command, now = Date.now(
     });
   }
   const finalObligation = getCanonicalMemorizeObligation(aggregate, leafId, logicalRunId);
+  if (finalObligation.checkpoint_eligible && !finalObligation.lifecycle?.unresolved_fragment_ids?.length) {
+    delete kernel.recovery_capsules[leafId];
+  }
   const transportFailed = command.transport_status === 'failed';
   attempt.parser_outcome = transportFailed ? null : parser;
   attempt.validation_outcome = transportFailed ? null : validation;
@@ -447,7 +477,7 @@ export function projectMemorizeKernelStatus(aggregateValue, input = {}) {
   const projection = projectMemorizeObligationLedger(aggregate);
   const pending = projection.next_eligible_obligation;
   const capsule = pending ? kernel.recovery_capsules[pending.obligation_id] ?? null : null;
-  const capsuleAssessment = capsule ? assessMemorizeRecoveryCapsule(capsule) : null;
+  const capsuleAssessment = selectMemorizeRecoveryAction(pending?.next_eligible_action, capsule);
   const durableBlocker = projection.pending_obligations.find((item) => item.current_state === 'blocked');
   const rawNextAction = durableBlocker?.next_eligible_action
     ?? capsuleAssessment?.next_action ?? pending?.next_eligible_action ?? null;
