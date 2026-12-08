@@ -164,7 +164,7 @@ const hooks = registerHooks({
     if ([longtermRuntimeUrl, sessionRuntimeUrl].includes(context.parentURL)) {
       if (specifier === './generate.js') return stub(
         `export const generateMemoryExtract = (...args) => globalThis.smeTestSessionProvider(...args);
-         export const getMemoryProviderCapabilities = () => ({});
+         export const getMemoryProviderCapabilities = () => globalThis.smeTestProviderCapabilities ?? {};
          export const getMemoryRequestBudget = () => ({
            configuredContextLimit: 8192, effectiveContextLimit: 8192,
            reservedOutputTokens: 600, safetyMargin: 128, protocolOverhead: 128,
@@ -744,9 +744,11 @@ for (const boundary of ['checkpoint', 'commit']) {
   });
 }
 
-for (const mode of ['no-update', 'record', 'receipt-failure', 'transport-failure', 'internal-session-retry', 'journal-reconciliation',
+for (const mode of ['no-update', 'record', 'receipt-failure', 'transport-failure', 'internal-session-retry',
+  'internal-session-retry-invalid-json-citations', 'journal-reconciliation',
   'journal-reconciliation-verifier-duplicate',
   'malformed-longterm-repartition', 'owner-coverage-resume', 'owner-no-update-resume', 'owner-budget-resume',
+  'owner-invalid-citation-resume', 'owner-outside-citation-resume',
   'response-save-failure', 'response-saved-interruption', 'response-shape-replay',
   'response-shape-citations', 'response-shape-citations-partial', 'response-citations-partial',
   'response-citations-none', 'response-citations-malformed', 'response-citations-provider-error',
@@ -756,6 +758,7 @@ for (const mode of ['no-update', 'record', 'receipt-failure', 'transport-failure
   'structural-ladder-repartition', 'structural-ladder-reload']) {
 test(mode === 'record' ? 'both adapters replay local write failures and Session retries transport after reload'
   : mode === 'internal-session-retry' ? 'internal Session retry settles every attempt before the next registration'
+    : mode === 'internal-session-retry-invalid-json-citations' ? 'Session does not persist a native JSON claim with mixed in-window and invalid citations'
     : mode === 'truncated-structured-repartition' ? 'Session repartitions after truncated structured recovery and resumes the remaining child'
     : mode === 'truncated-settlement-interruption' ? 'Session restores the split decision after interruption before publishing children'
     : mode === 'structural-ladder-repartition' ? 'Session splits after three structural failures without a fourth parent request'
@@ -772,10 +775,12 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
     : mode === 'owner-coverage-resume' ? 'Long-Term reload requests only missing owners and settles prior malformed fragments'
     : mode === 'owner-no-update-resume' ? 'Long-Term exact no-update recovery closes the pending fragment without rewriting saved owners'
     : mode === 'owner-budget-resume' ? 'Long-Term exhausted leaf does not advertise Resume or dispatch, even as an original request'
+    : mode === 'owner-invalid-citation-resume' ? 'Long-Term native batch rejects a mixed-type citation and resumes only the affected owner'
+    : mode === 'owner-outside-citation-resume' ? 'Long-Term native batch rejects an out-of-window citation and resumes only the affected owner'
     : `real Long-Term adapter: ${mode}`, async () => {
   const rejectReceipt = mode === 'receipt-failure';
   const rejectTransport = mode === 'transport-failure';
-  const internalRetry = mode === 'internal-session-retry';
+  const internalRetry = mode.startsWith('internal-session-retry');
   const responseBoundary = mode.startsWith('response-');
   const shapeReplay = mode === 'response-shape-replay';
   const shapeCitations = mode.startsWith('response-shape-citations');
@@ -920,11 +925,15 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
     if (mode.startsWith('owner-')) {
       const exhaustion = mode === 'owner-budget-resume';
       const recoveredNoUpdate = mode === 'owner-no-update-resume';
+      const invalidCitation = mode === 'owner-invalid-citation-resume';
+      const outsideCitation = mode === 'owner-outside-citation-resume';
+      globalThis.smeTestProviderCapabilities = { native_json_schema: true };
       const requiredOwners = ['A', 'B', 'C'];
       const range = { start: 0, end: 19 };
       const firstReply = { records: [
         { owner: 'A', type: 'fact', content: 'A keeps a blue bicycle.', source_indices: [1] },
-        { owner: 'B', type: 'fact', content: 'B keeps keys by the door.', source_indices: [] },
+        { owner: 'B', type: 'fact', content: 'B keeps keys by the door.',
+          source_indices: invalidCitation ? [null, 3] : outsideCitation ? [3, 20] : [] },
       ], no_update_owners: ['C'] };
       const requestedScopes = [];
       const writeOwners = [];
@@ -960,11 +969,18 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
             await saveChatMetadata(context);
           },
         }),
-        provider: async (prompt) => {
+        provider: async (prompt, { providerConstraints }) => {
           requestedScopes.push(owners);
           for (const owner of owners) assert.ok(prompt.includes(`- "${owner}"`));
+          const properties = providerConstraints.jsonSchema.properties.records.items.properties;
+          assert.deepEqual(properties.owner.enum, owners);
+          assert.deepEqual(properties.source_indices, {
+            type: 'array', minItems: 1, items: { type: 'integer', minimum: 0, maximum: 19 },
+          });
+          assert.match(prompt, /numbered excerpt \(0–19\)/);
           if (requestedScopes.length === 1) return JSON.stringify(firstReply);
           assert.deepEqual(owners, ['B']);
+          assert.match(prompt, /OWNER COVERAGE RECOVERY:.*identify the numbered source evidence/);
           if (recoveredNoUpdate) return JSON.stringify({ records: [], no_update_owners: ['B'] });
           return JSON.stringify({ records: [
             { ...firstReply.records[1], source_indices: exhaustion ? [] : [3] },
@@ -974,10 +990,13 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
       });
       const first = await runOwners({ owners: requiredOwners, action: 'dispatch_provider_request' });
       assert.equal(first.kind, 'partial_recoverable');
+      assert.deepEqual(writeOwners, ['A']);
       const work = () => selectMemorizeSourceTierWork(metadata.ledger, range, ['longterm']).longterm.obligation;
       const firstLeaf = saved.ledger.obligations[work().obligation_id];
       assert.equal(firstLeaf.lifecycle.unresolved_fragment_ids.length, 1);
       const firstFragment = firstLeaf.lifecycle.unresolved_fragment_ids[0];
+      assert.ok(firstFragment.endsWith(invalidCitation ? ':invalid_source_provenance'
+        : outsideCitation ? ':source_provenance_outside_window' : ':missing_source_provenance'));
       reload();
       const resume = () => {
         const selected = work();
@@ -1788,9 +1807,21 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
           return;
         }
         if (internalRetry) {
-          globalThis.smeTestSessionProvider = async () => {
+          const invalidJsonCitations = mode.endsWith('-invalid-json-citations');
+          if (invalidJsonCitations) globalThis.smeTestProviderCapabilities = { native_json_schema: true };
+          globalThis.smeTestSessionProvider = async (prompt, { providerConstraints }) => {
             sessionCalls++;
-            if (sessionCalls === 1) return 'This is conversational prose instead of memory records.';
+            if (sessionCalls === 1) {
+              if (!invalidJsonCitations) return 'This is conversational prose instead of memory records.';
+              assert.match(prompt, /numbered excerpt \(0–19\)/);
+              assert.deepEqual(providerConstraints.jsonSchema.properties.records.items.properties.source_indices, {
+                type: 'array', minItems: 1, items: { type: 'integer', minimum: 0, maximum: 19 },
+              });
+              return JSON.stringify({ records: [{
+                type: 'detail', content: 'A left the spare key on the kitchen table.', owner: 'chat',
+                source_indices: [3, 20], importance: 2, permanence: 'session',
+              }] });
+            }
             if (sessionCalls === 2) throw Object.assign(new Error('scripted retry failure'), { status: 503 });
             return 'NONE';
           };
@@ -1808,6 +1839,10 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
           assert.equal(entry.transport_failure.http_status, 503);
           const sessionEntries = journal.entries.filter((item) => item.tier === 'session');
           assert.equal(sessionEntries.length, 3);
+          if (invalidJsonCitations) {
+            assert.equal(saved.sessionMemories?.length ?? 0, 0);
+            assert.ok(sessionEntries.every((item) => item.parser_accepted_candidate_ids.length === 0));
+          }
           assert.ok(sessionEntries.every((item) => item.ledger_transition.status === 'applied_verified'));
           assert.equal(saved.live_memory_health.provider_attempt_audit.recent_attempts
             .filter((item) => item.tier === 'session' && item.terminal_outcome === 'running').length, 0);
@@ -1910,6 +1945,7 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
     if (transaction.state === 'active') rollbackCatchUpTransaction(transaction);
     delete globalThis.smeTestExtractionContext;
     delete globalThis.smeTestSessionProvider;
+    delete globalThis.smeTestProviderCapabilities;
     globalThis.fetch = fetchBefore;
   }
 });

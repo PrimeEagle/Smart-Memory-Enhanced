@@ -177,13 +177,13 @@ export function partitionSourceWindow(messages, renderPrompt, preflight) {
   let current = [];
   for (const message of messages) {
     const candidate = [...current, message];
-    if (preflight(renderPrompt(candidate)).fits) {
+    if (preflight(renderPrompt(candidate), candidate.length).fits) {
       current = candidate;
       continue;
     }
     if (current.length) partitions.push(current);
     const single = [message];
-    if (preflight(renderPrompt(single)).fits) current = single;
+    if (preflight(renderPrompt(single), single.length).fits) current = single;
     else {
       oversized.push(single);
       current = [];

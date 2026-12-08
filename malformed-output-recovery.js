@@ -3,6 +3,7 @@ import { analyzeBracketModifiers, analyzeTaggedMemoryOutput, getTaggedMemoryGram
 import { deriveRecoveryStageEligibility, RECOVERY_IMPLEMENTATION_VERSION, RECOVERY_STAGE_ORDER } from './recovery-stage-eligibility.js';
 import { classifyOwnerApplicability } from './owner-applicability.js';
 import { describeProviderTransportFailure } from './provider-dispatch-boundary.js';
+import { structuredCitationContract, validateStructuredCitations } from './structured-memory-citations.js';
 import { isMalformedPartitionReason, MAXIMUM_MALFORMED_SPLIT_DEPTH,
   MINIMUM_MALFORMED_CHILD_MESSAGES } from './malformed-repartition-policy.js';
 
@@ -53,17 +54,17 @@ export function selectRejectedTaggedFragments(response, { tier = 'longterm' } = 
   }).filter((entry) => entry.raw);
 }
 
-export function buildFragmentDecisionRecoveryPrompt(originalPrompt, fragments = [], { tier = 'session' } = {}) {
+export function buildFragmentDecisionRecoveryPrompt(originalPrompt, fragments = [], { tier = 'session', sourceMessageCount } = {}) {
   const allowedTypes = [...taggedTypes(tier)].join(', ');
   const payload = fragments.map((fragment) => ({
     fragment_id: fragment.fragment_id,
     rejected_claim: fragment.raw,
     rejection_reasons: fragment.reason_codes ?? [],
   }));
-  return `FRAGMENT DECISION RECOVERY\nAccepted sibling records are already durable and MUST NOT be repeated. Decide only the rejected fragments.\nAllowed types: ${allowedTypes}.\nReturn exactly one JSON object: {"decisions":[{"fragment_id":"...","disposition":"record|no_update","type":"...","claim":"...","source_indices":[0]}]}.\nFor record, copy only a supported claim and cite source indexes visible in the source excerpt. For no_update, omit claim/type/source_indices. Do not emit tags, modifiers, Markdown, or prose.\n\nSOURCE AND TASK\n${originalPrompt}\n\nREJECTED FRAGMENTS\n${JSON.stringify(payload)}`;
+  return `FRAGMENT DECISION RECOVERY\nAccepted sibling records are already durable and MUST NOT be repeated. Decide only the rejected fragments.\nAllowed types: ${allowedTypes}.\nReturn exactly one JSON object: {"decisions":[{"fragment_id":"...","disposition":"record|no_update","type":"...","claim":"...","source_indices":[0]}]}.\nFor record, copy only a supported claim. ${structuredCitationContract(sourceMessageCount).instruction} For no_update, omit claim/type/source_indices. Do not emit tags, modifiers, Markdown, or prose.\n\nSOURCE AND TASK\n${originalPrompt}\n\nREJECTED FRAGMENTS\n${JSON.stringify(payload)}`;
 }
 
-export function parseFragmentDecisionResponse(response, fragments = [], { tier = 'session', parse } = {}) {
+export function parseFragmentDecisionResponse(response, fragments = [], { tier = 'session', parse, sourceMessageCount } = {}) {
   const expected = new Set(fragments.map((fragment) => String(fragment.fragment_id)));
   let parsed;
   try {
@@ -91,12 +92,12 @@ export function parseFragmentDecisionResponse(response, fragments = [], { tier =
       return { valid: false, reason_code: 'fragment_decision_invalid_disposition_or_type', records: [], resolved_fragment_ids: [] };
     }
     const claim = String(decision.claim ?? '').trim();
-    const sources = [...new Set((decision.source_indices ?? []).map(Number)
-      .filter((value) => Number.isInteger(value) && value >= 0))];
-    if (claim.length <= 3 || sources.length === 0) {
-      return { valid: false, reason_code: 'fragment_decision_missing_claim_or_citation', records: [], resolved_fragment_ids: [] };
+    const citations = validateStructuredCitations(decision.source_indices, { sourceMessageCount });
+    if (claim.length <= 3 || citations.reason) {
+      return { valid: false, reason_code: claim.length <= 3 || citations.reason === 'missing_source_provenance'
+        ? 'fragment_decision_missing_claim_or_citation' : citations.reason, records: [], resolved_fragment_ids: [] };
     }
-    lines.push(`[${decision.type}:2:${tier === 'session' ? 'session' : 'permanent'}:sources=${sources.join(',')}] ${claim}`);
+    lines.push(`[${decision.type}:2:${tier === 'session' ? 'session' : 'permanent'}:sources=${citations.indices.join(',')}] ${claim}`);
     recordFragmentIds.push(id);
   }
   if (seen.size !== expected.size) return { valid: false, reason_code: 'fragment_decision_incomplete', records: [], resolved_fragment_ids: [] };
@@ -312,7 +313,7 @@ export function routeMalformedTaggedRecovery(response, { tier = 'longterm', reas
   };
 }
 
-function canonicalJsonRecord(record, tier) {
+function canonicalJsonRecord(record, tier, { requireCitations, sourceMessageCount } = {}) {
   if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
   const allowed = taggedTypes(tier);
   const type = String(record.type ?? record.memory_type ?? record.category ?? '').trim().toLowerCase();
@@ -326,17 +327,17 @@ function canonicalJsonRecord(record, tier) {
     : tier === 'session' ? 'session' : 'permanent';
   const entities = Array.isArray(record.entities) ? record.entities
     : record.entity ? [record.entity] : record.owner ? [record.owner] : [];
-  const sources = Array.isArray(record.source_indices) ? record.source_indices
-    : Array.isArray(record.source_messages) ? record.source_messages
-      : Array.isArray(record.sources) ? record.sources : [];
+  const sources = Object.hasOwn(record, 'source_indices') ? record.source_indices
+    : Object.hasOwn(record, 'source_messages') ? record.source_messages : record.sources;
+  const citations = validateStructuredCitations(sources, { sourceMessageCount });
+  if (citations.reason && (requireCitations || citations.reason !== 'missing_source_provenance')) return null;
   const modifiers = [importance, expiration];
   if (entities.length) modifiers.push(`entity=${entities.map(String).join(',')}`);
-  const validSources = sources.map(Number).filter((value) => Number.isInteger(value) && value >= 0);
-  if (validSources.length) modifiers.push(`sources=${validSources.join(',')}`);
+  if (citations.indices.length) modifiers.push(`sources=${citations.indices.join(',')}`);
   return `[${type}:${modifiers.join(':')}] ${content.replace(/\s+/g, ' ')}`;
 }
 
-function jsonRecords(response, tier) {
+function jsonRecords(response, tier, citationOptions) {
   let parsed;
   try { parsed = JSON.parse(String(response ?? '').trim()); } catch {
     return { lines: [], supported: false, valid_json: false, candidate_count: 0, rejected_count: 0 };
@@ -347,7 +348,7 @@ function jsonRecords(response, tier) {
   const candidates = Array.isArray(parsed) ? parsed
     : collectionKey ? parsed[collectionKey]
       : parsed && typeof parsed === 'object' ? [parsed] : [];
-  const lines = candidates.map((record) => canonicalJsonRecord(record, tier)).filter(Boolean);
+  const lines = candidates.map((record) => canonicalJsonRecord(record, tier, citationOptions)).filter(Boolean);
   return {
     lines,
     supported: recognizedContainer && lines.length === candidates.length,
@@ -357,9 +358,9 @@ function jsonRecords(response, tier) {
   };
 }
 
-export function parseStructuredMemoryResponse(response, { tier = 'longterm', parse } = {}) {
+export function parseStructuredMemoryResponse(response, { tier = 'longterm', parse, sourceMessageCount } = {}) {
   const text = String(response ?? '').trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '');
-  const json = jsonRecords(text, tier);
+  const json = jsonRecords(text, tier, { requireCitations: true, sourceMessageCount });
   const explicitEmpty = json.valid_json && json.supported && json.candidate_count === 0;
   const records = json.supported && typeof parse === 'function'
     ? parse(json.lines.join('\n')) : [];
@@ -374,7 +375,7 @@ export function parseStructuredMemoryResponse(response, { tier = 'longterm', par
 }
 
 export function buildStructuredMemoryProviderRequest(originalPrompt, {
-  tier = 'longterm', owner = null, allowedOwners = null, capabilities = {},
+  tier = 'longterm', owner = null, allowedOwners = null, capabilities = {}, sourceMessageCount,
 } = {}) {
   const simpleJsonFallback = capabilities.adaptive_protocol === true
     || capabilities.simple_json_records === true;
@@ -383,6 +384,7 @@ export function buildStructuredMemoryProviderRequest(originalPrompt, {
     protocol: 'tagged_lines_v1', capability_path: 'compatibility_tagged_lines',
   });
   const types = taggedTypes(tier);
+  const citations = structuredCitationContract(sourceMessageCount);
   const expiration = tier === 'session' ? 'session' : 'permanent';
   const recordSchema = {
     type: 'object', additionalProperties: false,
@@ -392,7 +394,7 @@ export function buildStructuredMemoryProviderRequest(originalPrompt, {
       content: { type: 'string' },
       owner: Array.isArray(allowedOwners) && allowedOwners.length
         ? { type: 'string', enum: [...allowedOwners] } : { type: 'string' },
-      source_indices: { type: 'array', items: { type: 'integer', minimum: 0 } },
+      source_indices: citations.schema,
       importance: { type: 'integer', minimum: 1, maximum: 3 },
       permanence: { type: 'string', enum: ['scene', 'session', 'permanent'] },
     },
@@ -411,7 +413,7 @@ export function buildStructuredMemoryProviderRequest(originalPrompt, {
   const emptyContract = multiOwner
     ? '{"records":[],"no_update_owners":["<every allowed owner with no supported update>"]}'
     : '{"records":[]}';
-  const prompt = `${originalPrompt}\n\nFINAL OUTPUT CONTRACT\nReturn one JSON object with a records array${multiOwner ? ' and a no_update_owners array' : ''}. Each record must contain type, content, owner, source_indices, importance, and permanence. Allowed types: ${types.join(', ')}. Use permanence ${expiration} unless the source clearly requires another allowed value. Every record must cite source indices. Use ${emptyContract} when no durable memory is supported. Do not return tagged lines, markdown, analysis, or prose.`;
+  const prompt = `${originalPrompt}\n\nFINAL OUTPUT CONTRACT\nReturn one JSON object with a records array${multiOwner ? ' and a no_update_owners array' : ''}. Each record must contain type, content, owner, source_indices, importance, and permanence. Allowed types: ${types.join(', ')}. Use permanence ${expiration} unless the source clearly requires another allowed value. ${citations.instruction} Use ${emptyContract} when no durable memory is supported. Do not return tagged lines, markdown, analysis, or prose.`;
   const nativeSchema = capabilities.native_json_schema === true;
   return Object.freeze({
     prompt, systemPrompt,
@@ -428,7 +430,7 @@ export function buildStructuredMemoryProviderRequest(originalPrompt, {
 }
 
 /** Conservative normalization. Success requires the ordinary parser to accept the result. */
-export function normalizeTaggedMemoryOutput(response, { tier = 'longterm', parse } = {}) {
+export function normalizeTaggedMemoryOutput(response, { tier = 'longterm', parse, sourceMessageCount } = {}) {
   const raw = String(response ?? '');
   const attempts = [];
   const tryPath = (path, text) => {
@@ -461,7 +463,7 @@ export function normalizeTaggedMemoryOutput(response, { tier = 'longterm', parse
   const allowed = taggedTypes(tier);
   const extracted = responseLines(unbulleted).filter((line) => new RegExp(`^\\s*\\[(?:${allowed.join('|')})(?:[^\\]]*)\\]\\s*\\S`, 'i').test(line)).join('\n');
   result ??= extracted && extracted !== unbulleted.trim() ? tryPath('extract_complete_tagged_lines', extracted) : null;
-  const json = jsonRecords(unfenced, tier);
+  const json = jsonRecords(unfenced, tier, { sourceMessageCount });
   result ??= json.supported ? tryPath('convert_supported_json_records', json.lines.join('\n')) : null;
   return {
     succeeded: Boolean(result),
@@ -487,12 +489,6 @@ export function buildChangedDimensionRegenerationPrompt(originalPrompt, { tier =
   // instruction most strongly; prepending this override allowed the original
   // prompt body to supersede the very schema change recovery was meant to make.
   return `${originalPrompt}\n\nRECOVERY MODE — FINAL OUTPUT CONTRACT\nReturn only complete tagged lines. No JSON, markdown, analysis, preface, or trailing commentary. Use only these types: ${types.join(', ')}. Use exactly this modifier order and spelling: [type:importance:expiration:entity=Name/type:sources=0,1]. Omit entity when none is grounded, but sources is mandatory. Use commas only inside entity and sources lists. Every record must cite source indices from the supplied numbered messages. If there are no supported records, output exactly NONE.`;
-}
-
-export function buildStructuredJsonRegenerationPrompt(originalPrompt, { tier = 'longterm' } = {}) {
-  const types = taggedTypes(tier);
-  const expiration = tier === 'session' ? 'session' : 'permanent';
-  return `${originalPrompt}\n\nFINAL MINIMUM-WINDOW RECOVERY — JSON ONLY\nThe tagged-line attempts could not be parsed. Return only a JSON array, with no markdown, analysis, preface, or trailing text. Each item must use exactly these keys: {"type":"${types[0]}","content":"supported claim","importance":2,"expiration":"${expiration}","entities":["Name"],"sources":[0]}. Allowed type values: ${types.join(', ')}. importance must be 1, 2, or 3. sources is mandatory and must contain only indices from the supplied numbered messages. entities may be an empty array. Do not add claims. If no supported record exists, return exactly [].`;
 }
 
 export function buildMinimalRecordRegenerationPrompt(originalPrompt, { tier = 'longterm' } = {}) {
@@ -843,7 +839,7 @@ export async function recoverMalformedTaggedOutput({
   originalAttempt, beginAttempt, finishAttempt: finishPhysicalAttempt, splitWindow = null,
   budget = createMalformedRecoveryBudget(), splitDepth = 0, resumeState = null,
   sourceUnits = [], owner = null, stagePartialRecords = null, providerCapabilities = {},
-  unresolvedFragments = [], onAttemptRegistered = null, onAttemptSettled = null,
+  unresolvedFragments = [], onAttemptRegistered = null, onAttemptSettled = null, sourceMessageCount,
 } = {}) {
   let pendingAttemptSettlement = Promise.resolve();
   const finishAttempt = (attempt, patch = {}) => {
@@ -884,7 +880,7 @@ export async function recoverMalformedTaggedOutput({
   const recoveryRoute = routeMalformedTaggedRecovery(response, { tier, reason: originalReason });
   const local = resumedLadder
     ? { succeeded: false, records: [], paths_attempted: [], structural: analyzeMalformedResponse('', { tier }) }
-    : normalizeTaggedMemoryOutput(response, { tier, parse });
+    : normalizeTaggedMemoryOutput(response, { tier, parse, sourceMessageCount });
   if (!resumedLadder && local.succeeded) {
     finishAttempt(originalAttempt, {
       terminal_outcome: 'completed', malformed_reason: null,
@@ -953,7 +949,7 @@ export async function recoverMalformedTaggedOutput({
       let records = String(repairedResponse).trim() === 'REPAIR_FAILED' ? [] : parse(repairedResponse);
       let normalized = null;
       if (!records.length && String(repairedResponse).trim() !== 'REPAIR_FAILED') {
-        normalized = normalizeTaggedMemoryOutput(repairedResponse, { tier, parse });
+        normalized = normalizeTaggedMemoryOutput(repairedResponse, { tier, parse, sourceMessageCount });
         records = normalized.records;
       }
       if (records.length) {
@@ -1009,7 +1005,7 @@ export async function recoverMalformedTaggedOutput({
       let records = parse(regeneratedResponse);
       let normalized = null;
       if (!records.length) {
-        normalized = normalizeTaggedMemoryOutput(regeneratedResponse, { tier, parse });
+        normalized = normalizeTaggedMemoryOutput(regeneratedResponse, { tier, parse, sourceMessageCount });
         records = normalized.records;
       }
       if (records.length) {
@@ -1083,7 +1079,7 @@ export async function recoverMalformedTaggedOutput({
       let jsonResponse;
       try {
         const structuredRequest = buildStructuredMemoryProviderRequest(originalPrompt, {
-          tier, owner, capabilities: providerCapabilities,
+          tier, owner, capabilities: { ...providerCapabilities, simple_json_records: true }, sourceMessageCount,
         });
         jsonResponse = await generate(structuredRequest.prompt, {
           responseLength, task: `${tier}-malformed-structured-json-regeneration`,
@@ -1110,17 +1106,17 @@ export async function recoverMalformedTaggedOutput({
           markMalformedRecoverySuccess(budget, 'structured_json_regeneration');
           return { records: [], explicit_none: true, stage: 'structured_json_regeneration', budget, original_reason: originalReason };
         }
-        const json = jsonRecords(jsonResponse, tier);
+        const json = jsonRecords(jsonResponse, tier, { requireCitations: true, sourceMessageCount });
         let records = [];
         let parserSelected = 'strict_json';
         let normalized = null;
-        if (json.valid_json && json.supported) records = parse(json.lines.join('\n'));
+        if (json.valid_json && json.lines.length) records = parse(json.lines.join('\n'));
         if (!records.length && actualFormat === 'tagged_lines') {
           parserSelected = 'strict_tagged_fallback_after_json_contract_violation';
           records = parse(jsonResponse);
         }
-        if (!records.length) {
-          normalized = normalizeTaggedMemoryOutput(jsonResponse, { tier, parse });
+        if (!records.length && actualFormat !== 'json') {
+          normalized = normalizeTaggedMemoryOutput(jsonResponse, { tier, parse, sourceMessageCount });
           records = normalized.records;
           if (records.length) parserSelected = 'local_normalization_fallback';
         }
@@ -1316,7 +1312,7 @@ export async function recoverMalformedTaggedOutput({
       let decisionResponse;
       try {
         decisionResponse = await generate(buildFragmentDecisionRecoveryPrompt(
-          originalPrompt, unresolvedFragments, { tier }), {
+          originalPrompt, unresolvedFragments, { tier, sourceMessageCount }), {
           responseLength: Math.min(Number(responseLength) || 600, 600),
           task: `${tier}-fragment-decision-regeneration`,
         });
@@ -1329,7 +1325,7 @@ export async function recoverMalformedTaggedOutput({
         decisionResponse = null;
       }
       if (decisionResponse !== null) {
-        const decision = parseFragmentDecisionResponse(decisionResponse, unresolvedFragments, { tier, parse });
+        const decision = parseFragmentDecisionResponse(decisionResponse, unresolvedFragments, { tier, parse, sourceMessageCount });
         if (decision.valid) {
           finishAttempt(attempt, {
             terminal_outcome: decision.records.length ? 'completed' : 'completed_no_candidates',

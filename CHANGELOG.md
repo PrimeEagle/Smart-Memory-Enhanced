@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.115] - 2026-12-08
+
+- Fixed a Memorize Chat failure where the structured output schema allowed Long-Term records with empty source citations. Long-Term and Session JSON extraction now require at least one integer citation within the supplied source window.
+- Local validation rejects malformed or out-of-range citations instead of coercing or silently discarding them. An owner marked both rejected and no-update remains pending rather than being treated as complete.
+- Long-Term owner recovery asks the provider to identify supporting messages before writing claims. It still requests only unresolved owners, preserves saved work, and honors the same request limits.
+- Added integration tests for malformed citations, owner-scoped Resume after reload, and checkpoint advancement without duplicate writes.
+
 ## [0.9.114] - 2026-12-07
 
 - Session extraction now splits a source window after repeated output-format failures instead of attempting a fourth provider request for the original window.

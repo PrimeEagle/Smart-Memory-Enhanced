@@ -479,7 +479,7 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
     const useSimpleJsonFallback = runProviderProfile?.signature === providerConfigSignature
       && runProviderProfile?.selected_protocol === 'simple_json_records_v1';
     const primaryProviderRequest = buildStructuredMemoryProviderRequest(prompt, {
-      tier: 'session', owner: null, capabilities: {
+      tier: 'session', owner: null, sourceMessageCount: sourceMessages.length, capabilities: {
         ...providerCapabilities, simple_json_records: useSimpleJsonFallback,
       },
     });
@@ -579,9 +579,9 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
       const split = partitionSourceWindow(
         sourceMessages,
         renderPrompt,
-        (candidatePrompt) => makeExtractionPreflight({
+        (candidatePrompt, sourceMessageCount) => makeExtractionPreflight({
           prompt: buildStructuredMemoryProviderRequest(candidatePrompt, {
-            tier: 'session', owner: null, capabilities: providerCapabilities,
+            tier: 'session', owner: null, capabilities: providerCapabilities, sourceMessageCount,
           }).prompt,
           estimateTokens,
           configuredContextLimit: splitBudget.configuredContextLimit,
@@ -1138,8 +1138,9 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
       healthUpdate({ response_received: true, parser_outcome: 'not_started' });
     }
     const primaryStructuredResult = !recoveryOnlyMode
-      && primaryProviderRequest.protocol === 'structured_json_schema_v1'
-      ? parseStructuredMemoryResponse(response, { tier: 'session', parse: parseSessionOutput })
+      && primaryProviderRequest.protocol !== 'tagged_lines_v1'
+      ? parseStructuredMemoryResponse(response, { tier: 'session', parse: parseSessionOutput,
+        sourceMessageCount: sourceMessages.length })
       : null;
     if (!recoveryOnlyMode && (String(response ?? '').trim().toUpperCase() === 'NONE'
       || primaryStructuredResult?.explicit_none === true)) {
@@ -1332,6 +1333,7 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
             });
           }
         },
+        sourceMessageCount: sourceMessages.length,
         sourceUnits: automaticFragmentRecovery
           ? [] : buildRecoverySourceUnits(sourceMessages, range.start, sourceWindowFingerprint),
         stagePartialRecords: async (records, details) => {

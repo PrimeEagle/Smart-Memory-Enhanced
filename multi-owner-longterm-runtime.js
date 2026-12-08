@@ -73,11 +73,11 @@ export async function extractAndStoreMultiOwnerMemories(
     perOwnerResponseLength * owners.length,
   ));
   const capabilities = { ...getMemoryProviderCapabilities(), simple_json_records: true };
-  const recoveryAttempt = Math.max(0, Number(options.recoveryAttempt ?? 0));
+  const recoveringOwnerCoverage = execution.provider.selected_recovery_action === 'recover_missing_owner_coverage';
   const basePrompt = `${buildMultiOwnerLongtermPrompt(sourcePrompt(sourceMessages), owners)}${
-    recoveryAttempt > 0 ? `\n\nRECOVERY PASS ${recoveryAttempt}: Return coverage only for the listed owners. Explicitly place every owner with no supported record in no_update_owners.` : ''}`;
+    recoveringOwnerCoverage ? '\n\nOWNER COVERAGE RECOVERY: For each listed owner, identify the numbered source evidence before writing each claim. Cite those exact indices. If an owner has no supported record, list that owner in no_update_owners instead of returning an uncited record.' : ''}`;
   const request = buildStructuredMemoryProviderRequest(basePrompt, {
-    tier: 'longterm', owner: null, allowedOwners: owners, capabilities,
+    tier: 'longterm', owner: null, allowedOwners: owners, capabilities, sourceMessageCount: sourceMessages.length,
   });
   const requestBudget = getMemoryRequestBudget(responseLength);
   const preflight = makeExtractionPreflight({
@@ -333,7 +333,6 @@ export async function extractAndStoreMultiOwnerMemories(
                 ? childOwnerCoverage.owners_requiring_recovery : owners;
               const outcome = await extractAndStoreMultiOwnerMemories(childOwners, child, statusFn, {
                 ...options, liveHealth: null, priorOwnerCoverage: childOwnerCoverage,
-                recoveryAttempt,
                 executionContext: extendMemorizeExecutionContext(execution, {
                   provider: {
                     root_obligation_id: pipeline.rootObligationId,
@@ -347,7 +346,7 @@ export async function extractAndStoreMultiOwnerMemories(
                     selected_recovery_action: action === 'recover_missing_owner_coverage'
                       ? action : 'dispatch_provider_request',
                     changed_recovery_dimensions: action === 'recover_missing_owner_coverage'
-                      ? ['missing_owner_subset', `recovery_pass_${recoveryAttempt}`]
+                      ? ['missing_owner_subset', 'citation_first_owner_contract', `recovery_pass_${recoveryAttempt}`]
                       : ['source_range', 'multi_owner_contract_size'],
                     resumed_pending_obligation: action === 'recover_missing_owner_coverage',
                     root_obligation_state: null,

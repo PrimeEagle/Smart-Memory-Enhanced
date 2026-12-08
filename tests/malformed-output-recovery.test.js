@@ -11,7 +11,7 @@ import {
   buildMinimalRecordRegenerationPrompt,
   buildSingleSourceUnitRegenerationPrompt,
   buildSingleSourceProviderRequest,
-  buildStructuredJsonRegenerationPrompt,
+  buildStructuredMemoryProviderRequest,
   classifyTaggedResponseFailure,
   consumeMalformedRecoveryRequest,
   createMalformedRecoveryBudget,
@@ -51,6 +51,31 @@ test('fragment decision recovery keeps exact identities and constructs metadata 
   assert.equal(parsed.records[0].importance, 2);
   assert.equal(parsed.records[0].expiration, 'session');
   assert.deepEqual(parsed.records[0].source_message_indices, [0]);
+});
+
+test('fragment decisions cannot settle a fragment by coercing or discarding invalid citations', () => {
+  const fragments = [{ fragment_id: 'claim-1', raw: 'She locked the gate.' }];
+  const scope = { tier: 'session', parse: parseSessionOutput, sourceMessageCount: 2 };
+  assert.match(buildFragmentDecisionRecoveryPrompt('bounded excerpt', fragments, scope), /\(0–1\)/);
+  for (const [source_indices, reason] of [
+    [[], 'fragment_decision_missing_claim_or_citation'],
+    [[1, null], 'invalid_source_provenance'],
+    [[1, '0'], 'invalid_source_provenance'],
+    [[1, 2], 'source_provenance_outside_window'],
+  ]) {
+    const reply = JSON.stringify({ decisions: [{
+      fragment_id: 'claim-1', disposition: 'record', claim: 'She locked the gate.', type: 'detail', source_indices,
+    }] });
+    const result = parseFragmentDecisionResponse(reply, fragments, scope);
+    assert.equal(result.valid, false);
+    assert.equal(result.reason_code, reason);
+    assert.deepEqual(result.resolved_fragment_ids, []);
+    assert.deepEqual(result.records, []);
+    assert.equal(normalizeTaggedMemoryOutput(JSON.stringify({ records: [{
+      type: 'detail', content: 'She locked the gate.', source_indices,
+    }] }), scope).succeeded, source_indices.length === 0,
+    'only genuinely missing citations may be normalized as uncited candidates for separate repair');
+  }
 });
 
 test('global and epoch recovery budgets remain mathematically distinct', () => {
@@ -251,10 +276,12 @@ test('response without a recoverable tagged claim skips compact repair and regen
 test('recovery output contracts follow the original prompt so local models cannot override them', () => {
   const original = 'ORIGINAL PROMPT\nReturn a legacy shape.';
   const tagged = buildChangedDimensionRegenerationPrompt(original, { tier: 'longterm' });
-  const json = buildStructuredJsonRegenerationPrompt(original, { tier: 'session' });
+  const { prompt: json } = buildStructuredMemoryProviderRequest(original, {
+    tier: 'session', capabilities: { simple_json_records: true }, sourceMessageCount: 2,
+  });
   assert.ok(tagged.indexOf('ORIGINAL PROMPT') < tagged.indexOf('RECOVERY MODE — FINAL OUTPUT CONTRACT'));
-  assert.ok(json.indexOf('ORIGINAL PROMPT') < json.indexOf('FINAL MINIMUM-WINDOW RECOVERY — JSON ONLY'));
-  assert.match(json, /sources is mandatory/);
+  assert.ok(json.indexOf('ORIGINAL PROMPT') < json.indexOf('FINAL OUTPUT CONTRACT'));
+  assert.match(json, /non-empty array of integer source indices.*\(0–1\)/);
   const minimal = buildMinimalRecordRegenerationPrompt(original, { tier: 'session' });
   assert.match(minimal, /exactly one complete supported record/i);
   assert.match(minimal, /sources=0/);

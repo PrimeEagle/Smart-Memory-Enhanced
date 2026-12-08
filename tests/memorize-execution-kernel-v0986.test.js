@@ -537,6 +537,34 @@ test('multi-owner native schema constrains owners and requires explicit no-updat
   assert.deepEqual(schema.properties.no_update_owners.items.enum, owners);
 });
 
+test('single-tier JSON contracts use the actual source window and reject non-integer, empty and mixed citations', () => {
+  for (const [tier, type] of [['session', 'detail'], ['longterm', 'fact']]) {
+    const sourceMessageCount = 2;
+    const parse = (text) => [{ text }];
+    for (const capabilities of [{ native_json_schema: true }, { simple_json_records: true }]) {
+      const request = buildStructuredMemoryProviderRequest('[0] first\n[1] second', {
+        tier, capabilities, sourceMessageCount,
+      });
+      assert.match(request.prompt, /non-empty array of integer source indices.*\(0–1\)/);
+      if (request.providerConstraints) assert.deepEqual(
+        request.providerConstraints.jsonSchema.properties.records.items.properties.source_indices,
+        { type: 'array', minItems: 1, items: { type: 'integer', minimum: 0, maximum: 1 } },
+      );
+    }
+    const resultFor = (source_indices) => parseStructuredMemoryResponse(JSON.stringify({ records: [{
+      type, content: 'A supported durable detail.', source_indices,
+    }] }), { tier, parse, sourceMessageCount });
+    assert.deepEqual(resultFor([0, 1, 1]).records.map(({ text }) => text.match(/sources=([\d,]+)/)[1]), ['0,1']);
+    for (const bad of [undefined, [], null, 0, [null], [false], ['0'], [0.5], [0, -1], [0, 2]]) {
+      const result = resultFor(bad);
+      assert.equal(result.accepted, false, JSON.stringify(bad));
+      assert.equal(result.explicit_none, false);
+      assert.equal(result.rejected_count, 1);
+      assert.deepEqual(result.records, []);
+    }
+  }
+});
+
 test('production tier pipeline routes final completion through the atomic kernel hook', async () => {
   const pipelineLeafId = 'session:chat:0-19:fp:0-19';
   let aggregate = register(createMemorizeExecutionAggregate(RUN), {

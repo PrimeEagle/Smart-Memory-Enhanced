@@ -1,4 +1,6 @@
 import { LONGTERM_CANDIDATE_MIN_LENGTH, LONGTERM_CANDIDATE_MAX_LENGTH } from './constants.js';
+import { validateStructuredCitations } from './structured-memory-citations.js';
+import { projectMultiOwnerCoverage } from './multi-owner-coverage.js';
 
 const normalize = (value) => String(value ?? '').trim().toLocaleLowerCase();
 const freeze = (value) => {
@@ -10,7 +12,7 @@ const freeze = (value) => {
 export function buildMultiOwnerLongtermPrompt(basePrompt, allowedOwners = []) {
   const owners = [...new Set(allowedOwners.map((owner) => String(owner ?? '').trim()).filter(Boolean))];
   return `${basePrompt}\n\nALLOWED OWNERS (use exactly one per record):\n${owners
-    .map((owner) => `- ${JSON.stringify(owner)}`).join('\n')}\n\nReturn one JSON object only:\n{"records":[{"owner":"<allowed owner>","type":"fact|event|preference|relationship|skill|goal|belief|possession","content":"...","source_indices":[0],"importance":1,"permanence":"permanent|temporary"}],"no_update_owners":["<allowed owner>"]}\nEvery record requires non-empty source_indices. Never assign one record to multiple owners. Each content field must contain one self-contained detail of ${LONGTERM_CANDIDATE_MIN_LENGTH}–${LONGTERM_CANDIDATE_MAX_LENGTH} characters.`;
+    .map((owner) => `- ${JSON.stringify(owner)}`).join('\n')}\n\nNever assign one record to multiple owners. Each content field must contain one self-contained detail of ${LONGTERM_CANDIDATE_MIN_LENGTH}–${LONGTERM_CANDIDATE_MAX_LENGTH} characters.`;
 }
 
 function parsedObject(response) {
@@ -40,19 +42,16 @@ export function partitionMultiOwnerLongtermResponse(response, {
   const rejected = [];
   for (const [recordIndex, source] of value.records.entries()) {
     const matches = ownerMatches.get(normalize(source?.owner)) ?? [];
-    const citations = [...new Set((Array.isArray(source?.source_indices)
-      ? source.source_indices : []).map(Number).filter(Number.isInteger))];
+    const citations = validateStructuredCitations(source?.source_indices, { allowedIndices: allowedSources });
     const reason = matches.length !== 1 ? matches.length === 0
       ? 'unknown_owner' : 'ambiguous_owner'
-      : citations.length === 0 ? 'missing_source_provenance'
-        : citations.some((index) => !allowedSources.has(index))
-          ? 'source_provenance_outside_window' : null;
+      : citations.reason;
     if (reason) {
       rejected.push({ record_index: recordIndex, owner: source?.owner ?? null,
         reason_code: reason });
       continue;
     }
-    accepted.push({ ...source, owner: matches[0], source_indices: citations,
+    accepted.push({ ...source, owner: matches[0], source_indices: citations.indices,
       _record_index: recordIndex });
   }
   const fingerprints = new Map();
@@ -78,14 +77,16 @@ export function partitionMultiOwnerLongtermResponse(response, {
   const explicitNoUpdate = [...new Set((Array.isArray(value.no_update_owners)
     ? value.no_update_owners : []).map((owner) => ownerMatches.get(normalize(owner)))
     .filter((matches) => matches?.length === 1).map((matches) => matches[0]))]
-    .filter((owner) => partitions[owner].length === 0);
-  const targetedRecoveryOwners = owners.filter((owner) => partitions[owner].length === 0
-    && !explicitNoUpdate.includes(owner));
+    .filter((owner) => partitions[owner].length === 0
+      && !rejected.some((item) => normalize(item.owner) === normalize(owner)));
+  const coverage = projectMultiOwnerCoverage({ required_owners: owners,
+    partitions, no_update_owners: explicitNoUpdate, rejected });
+  const acceptedCount = Object.values(partitions).reduce((sum, records) => sum + records.length, 0);
   return freeze({
-    status: rejected.length ? accepted.length ? 'partial' : 'rejected' : 'accepted',
+    status: rejected.length ? acceptedCount ? 'partial' : 'rejected' : 'accepted',
     partitions, no_update_owners: explicitNoUpdate, rejected,
-    targeted_recovery_owners: targetedRecoveryOwners,
-    accepted_record_count: Object.values(partitions).reduce((sum, records) => sum + records.length, 0),
+    targeted_recovery_owners: coverage.owners_requiring_recovery,
+    accepted_record_count: acceptedCount,
   });
 }
 

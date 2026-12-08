@@ -296,8 +296,8 @@ import {
 } from './shortterm-recovery-utils.js';
 
 const SME_BUILD_IDENTITY = Object.freeze({
-  extension_version: '0.9.114',
-  build_fingerprint: 'sme-v0.9.114-session-repartition-resume-r1',
+  extension_version: '0.9.115',
+  build_fingerprint: 'sme-v0.9.115-structured-citation-contract-r1',
   recovery_schema_version: SHORTTERM_RECOVERY_SCHEMA_VERSION,
   loaded_module_schema_versions: Object.freeze({
     shortterm_recovery: SHORTTERM_RECOVERY_SCHEMA_VERSION,
@@ -6402,7 +6402,6 @@ export function bindSettingsUI(ctrl) {
                 ownerSubset, chunk, setStatusMessage, {
                   requiredOwners: catchUpCharacterNames,
                   priorOwnerCoverage: activeOwnerCoverage,
-                  recoveryAttempt: attemptIndex,
                   extractionCoverage: runResult.extractionCoverage,
                   liveHealth: longtermLiveHealth,
                   executionContext: createMemorizeExecutionContext({
@@ -6421,7 +6420,7 @@ export function bindSettingsUI(ctrl) {
                       request_kind: action === 'recover_missing_owner_coverage'
                         ? 'multi_owner_recovery' : 'original',
                       changed_recovery_dimensions: action === 'recover_missing_owner_coverage'
-                        ? ['missing_owner_subset', `recovery_pass_${attemptIndex}`] : [],
+                        ? ['missing_owner_subset', 'citation_first_owner_contract', `recovery_pass_${attemptIndex}`] : [],
                     },
                     recovery: { completed_child_keys: completedOverflowChildren },
                     hooks: {

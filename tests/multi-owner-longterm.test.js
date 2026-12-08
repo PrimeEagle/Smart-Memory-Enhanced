@@ -70,6 +70,20 @@ test('unknown, ungrounded, and mixed-owner duplicates are quarantined', () => {
   assert.deepEqual(result.targeted_recovery_owners, owners);
 });
 
+test('contradictory no-update cannot close rejected output, even alongside a valid sibling record', () => {
+  const result = partitionMultiOwnerLongtermResponse(JSON.stringify({ records: [
+    { owner: 'A', type: 'fact', content: 'A owns a sturdy bicycle.', source_indices: [0] },
+    { owner: 'A', type: 'fact', content: 'A knows the gate code.', source_indices: [false] },
+    { owner: 'B', type: 'fact', content: 'B owns a spare lantern.', source_indices: [] },
+  ], no_update_owners: ['A', 'B', 'C'] }), {
+    allowed_owners: ['A', 'B', 'C'], source_indices: [0, 1],
+  });
+  assert.deepEqual(result.no_update_owners, ['C']);
+  assert.deepEqual(result.targeted_recovery_owners, ['A', 'B']);
+  assert.equal(result.accepted_record_count, 1);
+  assert.deepEqual(result.partitions.A[0].source_indices, [0]);
+});
+
 test('prompt contains the full owner list and a one-owner-per-record contract', () => {
   const prompt = buildMultiOwnerLongtermPrompt('SOURCE', owners);
   for (const owner of owners) assert.match(prompt, new RegExp(`"${owner}"`));
