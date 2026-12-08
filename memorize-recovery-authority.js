@@ -7,6 +7,7 @@ import { resumeNoProgressBlockIsCurrent, snapshotMemorizeResumeProgress }
 import { projectMemorizeKernelStatus } from './memorize-execution-kernel.js';
 import { hasSessionActionHandler } from './session-action-controller.js';
 import { assessMemorizeProviderDispatch, countMemorizeLeafTransmissions } from './memorize-provider-policy.js';
+import { REPARTITION_SESSION_WINDOW } from './malformed-repartition-policy.js';
 
 /** Only unfinished, plan-driven Short-Term work needs the specialized preflight. */
 function requiresShortTermRecovery(finalization) {
@@ -37,7 +38,8 @@ export function selectMemorizeResumePreflight(authority, {
   }
   return {
     eligible: true, decision: action,
-    reason: authority.pending_obligation ? 'exact_recovery_action_available' : action,
+    reason: action === REPARTITION_SESSION_WINDOW ? 'exhausted_window_can_be_repartitioned'
+      : authority.pending_obligation ? 'exact_recovery_action_available' : action,
     next_eligible_action: action,
   };
 }
@@ -176,7 +178,8 @@ export function deriveMemorizeRecoveryAuthority(input = {}) {
     schema_version: 1,
     state,
     pending_obligation: pending,
-    exact_recovery_stage: stageEligibility?.eligible_action ?? pending?.recovery_stage ?? null,
+    exact_recovery_stage: exactAction === REPARTITION_SESSION_WINDOW ? exactAction
+      : stageEligibility?.eligible_action ?? pending?.recovery_stage ?? null,
     next_executable_action: missingSessionHandler || providerBudgetExhausted ? null : exactAction,
     resume_eligible: eligible,
     resume_blockers: blockers,

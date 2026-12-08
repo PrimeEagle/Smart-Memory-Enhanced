@@ -136,6 +136,7 @@ import {
 } from './malformed-output-recovery.js';
 import { createSessionCandidateAccounting, inspectSessionCandidateShape,
   repairSessionCandidateShapes } from './session-candidate-utils.js';
+import { canRepartitionExhaustedSessionLeaf, REPARTITION_SESSION_WINDOW } from './malformed-repartition-policy.js';
 import {
   shouldVerifyPersistedPartialSessionRecords,
   verifyPersistedPartialSessionRecords,
@@ -516,7 +517,8 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
     const recordCompletedCoverage = pipeline.recordCompletedCoverage;
     const emitLifecycleEvent = pipeline.emitLifecycleEvent;
     const beginPhysicalAttempt = pipeline.beginAttempt;
-    if (execution.controller.lifecycle_required) await emitLifecycleEvent('obligation_registered', {
+    const localRepartition = execution.provider.selected_recovery_action === REPARTITION_SESSION_WINDOW;
+    if (execution.controller.lifecycle_required && !localRepartition) await emitLifecycleEvent('obligation_registered', {
       exact_reason_code: 'provider_request_not_started',
       next_eligible_action: 'dispatch_provider_request',
       recovery_intent: 'complete_source_extraction', recovery_stage: 'initial_dispatch',
@@ -782,6 +784,22 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
       return { completed: true, added };
     };
 
+    if (localRepartition) {
+      pipeline.requireSelectedAction(REPARTITION_SESSION_WINDOW);
+      const canonical = await pipeline.getCanonicalObligation();
+      const children = partitionMalformedSourceWindow(sourceMessages);
+      if (!execution.recovery.controller_owned
+        || !canRepartitionExhaustedSessionLeaf(canonical, malformedRecoveryDepth)
+        || canonical.source_fingerprint !== coverageBase.source_fingerprint
+        || canonical.source_range.start !== range.start || canonical.source_range.end !== range.end
+        || canonical.source_range.message_count !== sourceMessages.length || !children.length) {
+        throw Object.assign(new Error('Session repartition requires the exact saved source window.'), {
+          code: 'SME_SESSION_REPARTITION_SOURCE_MISMATCH', sme_origin: 'internal_invariant',
+          sme_obligation_id: leafObligationId,
+        });
+      }
+      await declareRecoveryChildren(children, canonical.exact_reason_code, canonical.provider_attempt_lineage.at(-1));
+    }
     if (!preflight.fits) {
       healthUpdate({ provider_outcome: 'locally_prevented', preflight: { ...preflight, prevented: true, resized_or_repartitioned: true } });
       const added = await splitWindow('prevented_preflight_context_overflow');

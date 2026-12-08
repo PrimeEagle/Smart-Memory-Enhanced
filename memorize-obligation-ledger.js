@@ -44,12 +44,14 @@ const nowValue = (value) => Number.isFinite(Number(value)) ? Number(value) : Dat
 export const MEMORIZE_ACTIONS = Object.freeze([
   'dispatch_provider_request', 'apply_journaled_provider_completion',
   'recover_missing_owner_coverage', 'aggregate_completed_children',
+  'repartition_session_window',
   'continue_source_traversal', 'continue_finalization', 'complete_run', 'stop_blocked',
 ]);
 export const MEMORIZE_ACTION_CONTRACTS = Object.freeze({
   dispatch_provider_request: Object.freeze({ provider_call_required: true, persistence_required: false }),
   recover_missing_owner_coverage: Object.freeze({ provider_call_required: true, persistence_required: false }),
   aggregate_completed_children: Object.freeze({ provider_call_required: false, persistence_required: false }),
+  repartition_session_window: Object.freeze({ provider_call_required: false, persistence_required: true }),
   apply_journaled_provider_completion: Object.freeze({ provider_call_required: false, persistence_required: true }),
   continue_source_traversal: Object.freeze({ provider_call_required: false, persistence_required: false }),
   continue_finalization: Object.freeze({ provider_call_required: false, persistence_required: false }),

@@ -12,6 +12,7 @@ import {
 import { preparePersistenceCommand, providerCompletionIdentity }
   from './persistence-command.js';
 import { hasVerifiedMultiOwnerCoverage } from './multi-owner-coverage.js';
+import { selectExhaustedSessionPartition } from './malformed-repartition-policy.js';
 import { assertSerializableDomain, cloneSerializableDomain } from './serializable-domain.js';
 
 export const MEMORIZE_EXECUTION_KERNEL_VERSION = 3;
@@ -479,11 +480,13 @@ export function projectMemorizeKernelStatus(aggregateValue, input = {}) {
   const capsule = pending ? kernel.recovery_capsules[pending.obligation_id] ?? null : null;
   const capsuleAssessment = selectMemorizeRecoveryAction(pending?.next_eligible_action, capsule);
   const durableBlocker = projection.pending_obligations.find((item) => item.current_state === 'blocked');
+  const localPartition = selectExhaustedSessionPartition(aggregate, pending);
   const rawNextAction = durableBlocker?.next_eligible_action
-    ?? capsuleAssessment?.next_action ?? pending?.next_eligible_action ?? null;
+    ?? localPartition ?? capsuleAssessment?.next_action ?? pending?.next_eligible_action ?? null;
   const nextAction = canonicalizeMemorizeKernelAction(rawNextAction);
   const executable = !durableBlocker && Boolean(pending)
-    && (capsuleAssessment?.executable ?? pending?.actionability_reason === 'canonical_exact_action_available');
+    && (Boolean(localPartition) || (capsuleAssessment?.executable
+      ?? pending?.actionability_reason === 'canonical_exact_action_available'));
   const complete = projection.completion_gate_satisfied;
   const internalViolations = validateMemorizeExecutionAggregate(aggregate).violations;
   return Object.freeze({
@@ -501,7 +504,7 @@ export function projectMemorizeKernelStatus(aggregateValue, input = {}) {
     next_action: nextAction,
     raw_obligation_action: rawNextAction,
     action_executable: executable,
-    provider_call_required: executable && (capsuleAssessment?.provider_call_required
+    provider_call_required: executable && !localPartition && (capsuleAssessment?.provider_call_required
       ?? pending?.provider_call_required === true),
     resume_enabled: executable && input.controller_active !== true,
     unresolved_application_error_count: internalViolations.length,

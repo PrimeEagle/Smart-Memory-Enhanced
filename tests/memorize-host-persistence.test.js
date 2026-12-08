@@ -752,11 +752,14 @@ for (const mode of ['no-update', 'record', 'receipt-failure', 'transport-failure
   'response-citations-none', 'response-citations-malformed', 'response-citations-provider-error',
   'response-citations-verifier-error', 'response-all-rejected-shape', 'response-all-rejected-provenance',
   'response-source-shape-long', 'response-source-shape-short',
-  'truncated-structured-repartition', 'truncated-settlement-interruption']) {
+  'truncated-structured-repartition', 'truncated-settlement-interruption',
+  'structural-ladder-repartition', 'structural-ladder-reload']) {
 test(mode === 'record' ? 'both adapters replay local write failures and Session retries transport after reload'
   : mode === 'internal-session-retry' ? 'internal Session retry settles every attempt before the next registration'
     : mode === 'truncated-structured-repartition' ? 'Session repartitions after truncated structured recovery and resumes the remaining child'
     : mode === 'truncated-settlement-interruption' ? 'Session restores the split decision after interruption before publishing children'
+    : mode === 'structural-ladder-repartition' ? 'Session splits after three structural failures without a fourth parent request'
+    : mode === 'structural-ladder-reload' ? 'an exhausted Session leaf resumes with local partition before any provider request'
     : mode === 'response-shape-replay' ? 'Session saves both derived records from a retained reply with stable IDs and no retransmission'
     : mode === 'response-shape-citations' ? 'Session independently repairs citations for both parts and saves them under the original parser identity'
     : mode === 'response-shape-citations-partial' ? 'Session does not transfer one split part’s repaired citation to its sibling'
@@ -784,8 +787,9 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
     'A left the spare key on the kitchen table beside a ceramic bowl painted with small white flowers so a visiting neighbor could get into the house during the afternoon.',
     'B moved the bicycle into the garden shed behind the garage after replacing the broken chain and checking that both front and rear tires held enough air.',
   ];
-  const interruptedBeforeSplit = mode === 'truncated-settlement-interruption';
-  const repartition = mode === 'truncated-structured-repartition' || interruptedBeforeSplit;
+  const structuralLadder = mode.startsWith('structural-ladder-');
+  const interruptedBeforeSplit = mode === 'truncated-settlement-interruption' || mode === 'structural-ladder-reload';
+  const repartition = structuralLadder || mode === 'truncated-structured-repartition' || interruptedBeforeSplit;
   let interruptSplit = interruptedBeforeSplit;
   const reconcileJournal = mode.startsWith('journal-reconciliation');
   const verifierDuplicate = mode === 'journal-reconciliation-verifier-duplicate';
@@ -1329,6 +1333,7 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
         }
         if (repartition) {
           const transmissions = [];
+          const parentTransmissions = structuralLadder ? 3 : 2;
           const sessionDiagnostics = {};
           globalThis.smeTestSessionProvider = async (_prompt, { task }) => {
             const running = Object.values(saved.ledger.obligations)
@@ -1338,6 +1343,15 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
             transmissions.push([start, end, task]);
             if (start === 0 && end === 19) {
               if (transmissions.length === 1) return '{"items":[]}';
+              if (structuralLadder) {
+                if (transmissions.length === 2) {
+                  assert.equal(task, 'session-malformed-structured-json-regeneration');
+                  return '{"unexpected_key":"not the requested schema"}';
+                }
+                assert.equal(transmissions.length, 3, 'no fourth request for the exhausted parent');
+                assert.equal(task, 'session-malformed-minimal-record-regeneration');
+                return '[detail:2:session:unknown=1:sources=3] A left the spare key on the kitchen table.';
+              }
               assert.equal(task, 'session-malformed-structured-json-regeneration');
               return '{"records":[{"type":"detail","content":"A left';
             }
@@ -1361,16 +1375,18 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
           if (interruptedBeforeSplit) {
             await assert.rejects(runSession('repartition'), (error) => error === splitWriteFailure);
           } else {
-            const interrupted = await runSession('repartition', () => transmissions.length === 3);
+            const interrupted = await runSession('repartition', () => transmissions.length === parentTransmissions + 1);
             assert.equal(interrupted.status, 'cancelled');
             assert.equal(interrupted.history[0].result.reason_code, 'canonical_recovery_children_declared');
-            assert.equal(interrupted.history[0].result.evidence.repartition_reason, 'truncated_json');
+            assert.equal(interrupted.history[0].result.evidence.repartition_reason,
+              structuralLadder ? 'invalid_modifier_syntax' : 'truncated_json');
           }
           assert.equal(saved.catch_up_checkpoint.next_source_offset, 0);
           const attempts = saved.live_memory_health.provider_attempt_audit.recent_attempts
             .filter((attempt) => attempt.tier === 'session');
-          assert.deepEqual(attempts.slice(0, 2).map((attempt) => attempt.malformed_reason),
-            ['json_returned_instead_of_tagged_records', 'truncated_json']);
+          assert.deepEqual(attempts.slice(0, parentTransmissions).map((attempt) => attempt.malformed_reason),
+            structuralLadder ? ['json_returned_instead_of_tagged_records', 'invalid_or_unsupported_json_schema', 'invalid_modifier_syntax']
+              : ['json_returned_instead_of_tagged_records', 'truncated_json']);
           assert.ok(attempts.every((attempt) => attempt.terminal_outcome !== 'running'));
           assert.equal(saved.sessionMemories?.length ?? 0, interruptedBeforeSplit ? 0 : 1);
           rollbackCatchUpTransaction(transaction);
@@ -1378,20 +1394,26 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
           context = { ...context, chatMetadata: { [META_KEY]: metadata } };
           globalThis.smeTestExtractionContext = context;
           transaction = beginCatchUpTransaction(context, { page_instance_id: 'page:child-resume' });
-          const authority = deriveMemorizeRecoveryAuthority({
-            checkpoint: { ...metadata.catch_up_checkpoint, status: 'awaiting_manual_resume' },
-            ledger: metadata.ledger,
-            provider_audit: metadata.live_memory_health.provider_attempt_audit,
-            provider_completion_journal: metadata.provider_completion_journal,
-          });
+          const localPartition = structuralLadder && interruptedBeforeSplit;
+          const checkpoint = { ...metadata.catch_up_checkpoint,
+            status: localPartition ? 'blocked_reconciliation_required' : 'awaiting_manual_resume',
+            run_manifest: { ...metadata.catch_up_checkpoint.run_manifest, obligation_ledger: metadata.ledger } };
+          const { authority, eligibility } = evaluateCatchUpResumePreflight(checkpoint, metadata);
           assert.equal(authority.resume_eligible, true);
-          assert.equal(authority.next_executable_action, 'dispatch_provider_request');
+          assert.equal(eligibility.next_eligible_action,
+            localPartition ? 'repartition_session_window' : 'dispatch_provider_request');
+          assert.equal(authority.provider_call_permitted, !localPartition);
           assert.equal(authority.pending_obligation.source_range.start, interruptedBeforeSplit ? 0 : 10);
           assert.equal(selectMemorizeSourceTierWork(metadata.ledger, range, enabled_tiers).longterm.dispatch, false);
           const resumed = await runSession('child-resume');
           assert.equal(resumed.status, 'complete');
+          if (localPartition) {
+            assert.equal(resumed.history[0].selected.action, 'repartition_session_window');
+            assert.equal(resumed.history[0].selected.provider_call_required, false);
+            assert.equal(resumed.history[0].result.evidence.producing_attempt_id, attempts[2].attempt_id);
+          }
           assert.deepEqual(transmissions.map(([start, end]) => [start, end]),
-            [[0, 19], [0, 19], [0, 9], [10, 19]]);
+            [...Array.from({ length: parentTransmissions }, () => [0, 19]), [0, 9], [10, 19]]);
           assert.equal(sessionDiagnostics.malformedOutput, 1,
             'only the malformed primary dispatch is counted, not recovery-only scheduler entry');
           metadata.catch_up_checkpoint.run_manifest.obligation_ledger = metadata.ledger;

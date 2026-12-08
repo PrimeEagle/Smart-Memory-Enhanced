@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.114] - 2026-12-07
+
+- Session extraction now splits a source window after repeated output-format failures instead of attempting a fourth provider request for the original window.
+- Resume can split an exhausted Session window locally when the saved source still matches and no partial records or unresolved fragments would be replayed. Completed sibling work is preserved.
+- Added integration tests for the three-failure sequence and for interruptions before and after saving the split.
+
 ## [0.9.113] - 2026-12-07
 
 - Memorize Chat now resumes Long-Term recovery for only the owners still needing a result, without re-requesting or rewriting completed owners.

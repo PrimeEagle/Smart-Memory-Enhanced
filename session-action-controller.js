@@ -6,6 +6,7 @@ const sessionActionBindings = Object.freeze({
   dispatch_provider_request: 'extract',
   apply_journaled_provider_completion: 'extract',
   aggregate_completed_children: 'aggregate',
+  repartition_session_window: 'extract',
 });
 
 export function hasSessionActionHandler(action) {

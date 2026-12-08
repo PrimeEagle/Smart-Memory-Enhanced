@@ -155,13 +155,33 @@ test('a claimed completion without a canonical transition fails before duplicate
   assert.equal(calls, 1);
 });
 
-test('Session exposes handlers for dispatch, retained reply replay, and aggregation', () => {
-  for (const action of ['dispatch_provider_request', 'apply_journaled_provider_completion', 'aggregate_completed_children']) {
+test('Session exposes handlers for dispatch, retained reply replay, repartition and aggregation', () => {
+  for (const action of ['dispatch_provider_request', 'apply_journaled_provider_completion',
+    'repartition_session_window', 'aggregate_completed_children']) {
     assert.equal(hasSessionActionHandler(action), true);
     assert.ok(getMemorizeActionContract(action));
   }
   assert.equal(hasSessionActionHandler('recover_missing_owner_coverage'), false);
   assert.throws(() => runSessionActionController({ extract: () => {} }), /has no aggregate adapter/);
+});
+
+test('local repartition is limited to an exhausted structural leaf with no partial work', () => {
+  const id = 'root';
+  const base = obligation(id, 0, 19, { current_state: 'pending_recovery',
+    exact_reason_code: 'invalid_modifier_syntax', budget_state: { transmitted_attempt_ids: ['1', '2', '3'] } });
+  const select = (item) => selectCanonicalMemorizeAction({
+    ledger: { obligations: { [id]: item } }, tier: 'session', root_obligation_id: id,
+  });
+  assert.equal(select(base).action, 'repartition_session_window');
+  assert.equal(select(base).provider_call_required, false);
+  for (const patch of [
+    { budget_state: { transmitted_attempt_ids: ['1', '2'] } },
+    { exact_reason_code: 'provider_http_503' },
+    { source_range: { start: 0, end: 8, message_count: 9 } },
+    { lifecycle: { durably_persisted_record_ids: ['record'] } },
+    { lifecycle: { unresolved_fragment_ids: ['fragment'] } },
+    { next_eligible_action: 'apply_journaled_provider_completion' },
+  ]) assert.notEqual(select({ ...base, ...patch }).action, 'repartition_session_window');
 });
 
 test('unbound action fails closed and never falls through to provider dispatch', async () => {

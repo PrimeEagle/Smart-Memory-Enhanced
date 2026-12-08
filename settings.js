@@ -296,8 +296,8 @@ import {
 } from './shortterm-recovery-utils.js';
 
 const SME_BUILD_IDENTITY = Object.freeze({
-  extension_version: '0.9.113',
-  build_fingerprint: 'sme-v0.9.113-owner-coverage-resume-r1',
+  extension_version: '0.9.114',
+  build_fingerprint: 'sme-v0.9.114-session-repartition-resume-r1',
   recovery_schema_version: SHORTTERM_RECOVERY_SCHEMA_VERSION,
   loaded_module_schema_versions: Object.freeze({
     shortterm_recovery: SHORTTERM_RECOVERY_SCHEMA_VERSION,
@@ -5593,8 +5593,8 @@ export function bindSettingsUI(ctrl) {
           ledger: checkpoint.run_manifest.obligation_ledger,
           provider_audit: providerAudit,
         });
-        plannedResumeAction = reconciledResumeEligibility?.next_eligible_action
-          ?? resumeProgressBefore.exact_action;
+        plannedResumeAction = resumeProgressBefore.exact_action
+          ?? reconciledResumeEligibility?.next_eligible_action;
       }
       // v0.9.57 could run and commit final reconciliation after source-tier
       // ingestion paused. On resume, remove every premature finalization

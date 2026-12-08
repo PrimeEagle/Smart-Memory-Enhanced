@@ -121,10 +121,12 @@ export function selectRecoveryPresentation(input = {}) {
     ? ` ${finalization.completed_phase_count} finalization phase${finalization.completed_phase_count === 1 ? '' : 's'} are safely committed${finalization.active_phase ? `; retrying ${formatIdentifier(finalization.active_phase, 'pending phase')}` : ''}.` : '';
   const operatorActionRequired = resumeEligibility.eligible !== true;
   const reconstructing = resumeEligibility.decision === 'reconstruct_successor_from_committed_boundary';
-  const providerText = recovery?.exact_recovery_stage === 'single_source_unit_regeneration'
+  const providerText = authority?.next_executable_action === 'repartition_session_window'
+    ? ' Resume first splits the exhausted Session window locally. Only the new child windows can send requests.'
+    : recovery?.exact_recovery_stage === 'single_source_unit_regeneration'
     ? ' Remaining malformed output will be retried one source message at a time; each validated result is saved before the next message.'
     : recovery?.exact_pending_obligation
-      ? ` Pending ${recovery.exact_pending_obligation.tier === 'session' ? 'Session' : 'Long-Term'} obligation ${recovery.exact_pending_obligation.source_range?.start ?? '?'}–${recovery.exact_pending_obligation.source_range?.end ?? '?'}: ${formatIdentifier(recovery.exact_pending_obligation.exact_reason_code, 'pending recovery')}. Next action: ${formatIdentifier(recovery.exact_pending_obligation.next_eligible_action, 'resume exact obligation')}.` : '';
+      ? ` Pending ${recovery.exact_pending_obligation.tier === 'session' ? 'Session' : 'Long-Term'} obligation ${recovery.exact_pending_obligation.source_range?.start ?? '?'}–${recovery.exact_pending_obligation.source_range?.end ?? '?'}: ${formatIdentifier(recovery.exact_pending_obligation.exact_reason_code, 'pending recovery')}. Next action: ${formatIdentifier(authority?.next_executable_action ?? recovery.exact_pending_obligation.next_eligible_action, 'resume exact obligation')}.` : '';
   const transactionLocked = Boolean(transaction);
   const disabled = running || transactionLocked || operatorActionRequired;
   const label = running ? 'Resumed Automatically'

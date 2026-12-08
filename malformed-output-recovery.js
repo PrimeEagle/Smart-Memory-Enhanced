@@ -3,6 +3,8 @@ import { analyzeBracketModifiers, analyzeTaggedMemoryOutput, getTaggedMemoryGram
 import { deriveRecoveryStageEligibility, RECOVERY_IMPLEMENTATION_VERSION, RECOVERY_STAGE_ORDER } from './recovery-stage-eligibility.js';
 import { classifyOwnerApplicability } from './owner-applicability.js';
 import { describeProviderTransportFailure } from './provider-dispatch-boundary.js';
+import { isMalformedPartitionReason, MAXIMUM_MALFORMED_SPLIT_DEPTH,
+  MINIMUM_MALFORMED_CHILD_MESSAGES } from './malformed-repartition-policy.js';
 
 export const MALFORMED_RECOVERY_SCHEMA_VERSION = 7;
 
@@ -15,8 +17,8 @@ export const MALFORMED_RECOVERY_LIMITS = Object.freeze({
   fragment_decision_regenerations: 1,
   single_source_unit_regenerations_per_unit: 1,
   single_source_contract_enforcements_per_unit: 1,
-  maximum_split_depth: 2,
-  minimum_child_messages: 5,
+  maximum_split_depth: MAXIMUM_MALFORMED_SPLIT_DEPTH,
+  minimum_child_messages: MINIMUM_MALFORMED_CHILD_MESSAGES,
   // The initial request plus at most two changed transmissions. Recovery
   // switches protocol instead of traversing a long fixed ladder.
   maximum_additional_provider_requests: 20,
@@ -1034,6 +1036,8 @@ export async function recoverMalformedTaggedOutput({
   let splitConsidered = false;
   const tryRepartition = async () => {
     if (splitConsidered || !splitWindow
+      || unresolvedFragments.length || acceptedPartialRecords.length || stagedCompletedUnitKeys.size
+      || durablePartialRecordCount() > 0
       || splitDepth >= MALFORMED_RECOVERY_LIMITS.maximum_split_depth) return null;
     splitConsidered = true;
     // Settle the reply that motivated the split before publishing children.
@@ -1230,9 +1234,11 @@ export async function recoverMalformedTaggedOutput({
         recovery_stage: 'minimal_record_regeneration', final_disposition: 'minimal_record_provider_failure',
         recovery_ladder_terminal: true, accepted_candidate_count: acceptedPartialRecords.length });
       lastProviderError = error;
+      lastFailedAttempt = attempt;
       minimalResponse = null;
     }
     if (minimalResponse !== null) {
+      lastProviderError = null;
       const actualFormat = detectRecoveryResponseFormat(minimalResponse, { tier });
       if (String(minimalResponse).trim().toUpperCase() === 'NONE') {
         finishAttempt(attempt, { terminal_outcome: acceptedPartialRecords.length ? 'completed' : 'completed_no_candidates',
@@ -1283,7 +1289,16 @@ export async function recoverMalformedTaggedOutput({
         candidate_rejections: candidateRejections,
         accepted_partial_output_persisted: false, missing_required_results: true,
         obligation_closure_reason: 'bounded_minimal_record_fallback_exhausted' });
+      lastFailedAttempt = attempt;
     }
+  }
+
+  // Once representation changes fail, change the source window before
+  // attempting source-unit provider calls on the same leaf. Leave targeted
+  // fragment recovery and already-accepted work on their original boundary.
+  if (!lastProviderError && isMalformedPartitionReason(lastReason)) {
+    const repartition = await tryRepartition();
+    if (repartition) return repartition;
   }
 
   const fragmentDecisionEligible = unresolvedFragments.length > 0

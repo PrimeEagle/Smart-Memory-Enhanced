@@ -1,5 +1,6 @@
 import { getMemorizeActionContract } from './memorize-obligation-ledger.js';
 import { cloneSerializableDomain } from './serializable-domain.js';
+import { selectExhaustedSessionPartition } from './malformed-repartition-policy.js';
 
 const cloneActionData = (value) => cloneSerializableDomain(value, {
   path: '$.action_selection', stage: 'action_selection_projection',
@@ -40,7 +41,8 @@ function selectWithin(ledger, obligation, root, recoveryDepth = 0) {
     action: 'aggregate_completed_children', obligation: cloneActionData(obligation),
     root_obligation: cloneActionData(root), provider_call_required: false,
   });
-  const action = obligation.next_eligible_action ?? 'dispatch_provider_request';
+  const action = selectExhaustedSessionPartition(ledger, obligation)
+    ?? obligation.next_eligible_action ?? 'dispatch_provider_request';
   const contract = getMemorizeActionContract(action);
   return Object.freeze({
     kind: contract?.provider_call_required === false ? 'local_action' : 'dispatch_leaf',

@@ -4,6 +4,7 @@ import {
   canonicalizeMemorizeKernelAction,
   MEMORIZE_ACTION_HANDLER_REVISION,
 } from './memorize-execution-kernel.js';
+import { selectExhaustedSessionPartition } from './malformed-repartition-policy.js';
 
 const freeze = (value) => {
   if (!value || typeof value !== 'object' || Object.isFrozen(value)) return value;
@@ -25,7 +26,8 @@ export function snapshotMemorizeResumeProgress({ checkpoint = null, ledger = nul
     canonical_obligation_id: pending?.obligation_id ?? null,
     canonical_revision: Number(pending?.revision ?? 0),
     current_state: pending?.current_state ?? null,
-    exact_action: canonicalizeMemorizeKernelAction(pending?.next_eligible_action) ?? null,
+    exact_action: selectExhaustedSessionPartition(canonicalLedger, pending)
+      ?? canonicalizeMemorizeKernelAction(pending?.next_eligible_action) ?? null,
     raw_obligation_action: pending?.next_eligible_action ?? null,
     action_handler_revision: MEMORIZE_ACTION_HANDLER_REVISION,
     action_receipt_count: receipts.length,
