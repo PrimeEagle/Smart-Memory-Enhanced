@@ -1258,7 +1258,7 @@ test('profile prompt requires exact authoritative descriptors and family traces 
 
 test('page-instance accounting spans source work, finalization, export, and completed-run cleanup', () => {
   const settings = read('settings.js');
-  assert.match(settings, /reconcilePageRunInstance\(metadata, checkpoint, priorMarker, pageInstanceId,[\s\S]*startupEvidence/);
+  assert.match(settings, /reconcilePageRunInstance\(proposal, checkpoint, marker, pageInstanceId,[\s\S]*startupEvidence/);
   assert.match(settings, /updateActivePageMarker\(checkpoint, 'source_extraction', 'in_flight'\)/);
   assert.match(settings, /updateActivePageMarker\(checkpoint, key, 'in_flight'\)/);
   assert.match(settings, /page_run_lifecycle: summarizePageRunLifecycle/);

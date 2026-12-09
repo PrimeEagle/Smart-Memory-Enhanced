@@ -1,7 +1,7 @@
 /** Bounded, content-free accounting for actual Long-Term/Session provider calls. */
 import { analyzeMalformedResponse, classifyTaggedResponseFailure } from './malformed-output-recovery.js';
 import { deriveRecoveryStageEligibility, RECOVERY_IMPLEMENTATION_VERSION } from './recovery-stage-eligibility.js';
-import { acknowledgeProviderCompletionLedger, recordProviderCompletion } from './provider-completion-journal.js';
+import { acknowledgeProviderCompletionLedger, findCurrentRunProviderCompletion, recordProviderCompletion } from './provider-completion-journal.js';
 
 /** Publish audit and journal evidence inside the same transaction as the kernel receipt. */
 export function settleProviderTransportFailure(metadata, command, receipt) {
@@ -49,9 +49,9 @@ const PROVIDER_ATTEMPT_TRANSITIONS = Object.freeze({
   dispatched: new Set(['awaiting_response', 'cancelled', 'failed', 'interrupted_completion_unknown']),
   awaiting_response: new Set(['response_received', 'malformed', 'failed', 'cancelled',
     'interrupted_completion_unknown', 'superseded', 'safely_committed']),
-  response_received: new Set(['parsing', 'malformed', 'failed', 'interrupted_completion_unknown']),
-  parsing: new Set(['validation', 'malformed', 'failed']),
-  validation: new Set(['persistence_pending', 'failed']),
+  response_received: new Set(['parsing', 'safely_committed', 'malformed', 'failed', 'interrupted_completion_unknown']),
+  parsing: new Set(['validation', 'safely_committed', 'malformed', 'failed', 'interrupted_completion_unknown']),
+  validation: new Set(['persistence_pending', 'safely_committed', 'failed', 'interrupted_completion_unknown']),
   persistence_pending: new Set(['safely_committed', 'failed', 'interrupted_completion_unknown']),
 });
 
@@ -114,6 +114,7 @@ function ensureRecoveryWindows(audit) {
       ...window.recovery_stages_attempted, event.recovery_stage,
     ])];
     if (!SUCCESSFUL_TERMINAL_OUTCOMES.has(event.terminal_outcome)
+      && event.terminal_outcome !== 'interrupted_completion_unknown'
       && event.source_unit_completed !== true && event.recovery_stage) {
       window.exhausted_stages = [...new Set([...window.exhausted_stages, event.recovery_stage])];
     }
@@ -573,7 +574,7 @@ export function markProviderAttemptDispatched(metadata, event, patch = {}) {
 }
 
 export function finishProviderAttempt(metadata, event, patch = {}) {
-  if (!metadata || !event || event.terminal_outcome !== 'running') return event;
+  if (!metadata || !event || !['running', 'response_retained_for_replay'].includes(event.terminal_outcome)) return event;
   // A terminal provider response/failure is itself conclusive evidence that
   // transmission occurred. This also keeps independent non-controller paths
   // on the same accounting model.
@@ -1020,6 +1021,35 @@ export function settleOrphanedProviderAttempts(metadata, input = {}) {
       attempt.child_obligation_id, attempt.leaf_obligation_id,
     ].includes(input.obligation_id)) continue;
     if (lineage.size && !lineage.has(attempt.attempt_id)) continue;
+    const completion = findCurrentRunProviderCompletion(metadata, {
+      logical_run_id: attempt.logical_run_id, attempt_id: attempt.attempt_id,
+      obligation_leaf_id: attempt.child_obligation_id ?? attempt.leaf_obligation_id
+        ?? attempt.logical_obligation_id,
+      source_fingerprint: attempt.source_fingerprint,
+    });
+    if (completion?.response_text != null) {
+      // A stopped controller does not invalidate a saved provider reply.
+      // Keep the journal unchanged; replay will finish downstream accounting.
+      attempt.terminal_outcome = 'response_retained_for_replay';
+      attempt.final_disposition = 'local_replay_required';
+      transitionProviderAttemptState(attempt, 'response_received', input);
+      settled.push(attempt.attempt_id);
+      continue;
+    }
+    if (attempt.transmission_started !== true) {
+      attempt.terminal_outcome = 'cancelled_before_dispatch';
+      attempt.registration_state = 'reconciled_not_dispatched';
+      attempt.registration_disposition = 'discarded_before_provider_transmission';
+      transitionProviderAttemptState(attempt, 'cancelled', input);
+      recordProviderCompletion(metadata, attempt, {
+        provider_disposition: 'cancelled_before_dispatch',
+        persistence: { status: 'not_applicable', durable_record_ids: [], reason_code: 'not_transmitted' },
+        manifest_transition: { status: 'not_applicable', reason_code: 'not_transmitted' },
+        ledger_transition: { status: 'not_applicable', disposition: 'pending_recovery', reason_code: 'not_transmitted' },
+      });
+      settled.push(attempt.attempt_id);
+      continue;
+    }
     finishProviderAttempt(metadata, attempt, {
       terminal_outcome: 'interrupted_completion_unknown',
       failure_classification: input.reason_code ?? 'controller_lease_closed_before_completion',
@@ -1033,6 +1063,8 @@ export function settleOrphanedProviderAttempts(metadata, input = {}) {
         reason_code: 'interrupted_completion_unknown' },
       manifest_transition: { status: 'pending_reconciliation',
         reason_code: 'interrupted_completion_unknown' },
+      ledger_transition: { status: 'not_applicable', disposition: 'pending_recovery',
+        reason_code: 'interrupted_attempt_has_no_semantic_completion' },
     });
     settled.push(attempt.attempt_id);
   }

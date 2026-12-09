@@ -1,7 +1,7 @@
 import { completedMemorizeOutcome, isMemorizeOutcome, memorizeOutcomeFromException } from './memorize-outcome.js';
 
 /** One execution boundary shared by initial and resumed Memorize Chat runs. */
-export function createMemorizeRunEngine() {
+export function createMemorizeRunEngine({ withOwnership = (operation) => operation(), onOwnershipBusy } = {}) {
   let activeInvocation = null;
   return Object.freeze({
     get active_invocation() { return activeInvocation; },
@@ -17,7 +17,13 @@ export function createMemorizeRunEngine() {
         started_at: Date.now(),
       });
       try {
-        const value = await operation.apply(thisArg, args);
+        const value = await withOwnership(() => operation.apply(thisArg, args));
+        if (value?.status === 'ownership_busy') {
+          onOwnershipBusy?.();
+          return memorizeOutcomeFromException(Object.assign(new Error('Memorize Chat is owned by another tab.'), {
+            code: 'already_running',
+          }), { kind: 'blocked', resumable: false });
+        }
         return isMemorizeOutcome(value) ? value : completedMemorizeOutcome(value);
       } catch (error) {
         const outcome = memorizeOutcomeFromException(error);

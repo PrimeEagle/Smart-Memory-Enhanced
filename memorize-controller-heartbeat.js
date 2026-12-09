@@ -1,6 +1,9 @@
 /** Durable controller heartbeat and multi-signal stale classification. */
 import { createStaleControllerAudit } from './memorize-domain-dtos.js';
 export const MEMORIZE_CONTROLLER_HEARTBEAT_SCHEMA_VERSION = 1;
+export function isActiveMemorizeCheckpoint(status) {
+  return status === 'in_progress' || status === 'in_progress_with_recovery_backlog';
+}
 export const MEMORIZE_AWAIT_POINTS = new Set([
   'provider_request', 'response_parse', 'downstream_validation', 'canonical_persistence',
   'metadata_save', 'transaction_checkpoint', 'child_manifest_update', 'obligation_update',
@@ -15,6 +18,7 @@ export function updateMemorizeControllerHeartbeat(checkpoint, runtime, patch = {
     schema_version: MEMORIZE_CONTROLLER_HEARTBEAT_SCHEMA_VERSION,
     controller_invocation_id: runtime?.invocation_id ?? prior.controller_invocation_id ?? null,
     page_instance_id: runtime?.page_instance_id ?? prior.page_instance_id ?? null,
+    page_owner_lease: patch.page_owner_lease ?? prior.page_owner_lease ?? false,
     attempt_number: runtime?.attempt_number ?? prior.attempt_number ?? null,
     phase: patch.phase ?? runtime?.phase ?? prior.phase ?? null,
     tier: patch.tier ?? runtime?.tier ?? prior.tier ?? null,

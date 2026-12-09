@@ -296,6 +296,7 @@ export function createCompactFailureDiagnostics(current = {}, createdAt = Date.n
         ?? attempt?.logical_obligation_id ?? pending?.obligation_id),
     },
     root_error: rootError,
+    ...(current.startup_recovery ? { startup_recovery: current.startup_recovery } : {}),
     transaction_state: nullable(recovery.transaction_state),
     controller_state: {
       controller_invocation_id: nullable(current.controller_heartbeat?.controller_invocation_id

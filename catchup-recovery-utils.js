@@ -4,13 +4,15 @@ import { cloneSerializableDomain } from './serializable-domain.js';
 import { createUnresolvedObligationSummary } from './memorize-domain-dtos.js';
 import { deriveMemorizeRecoveryAuthority, selectMemorizeResumePreflight } from './memorize-recovery-authority.js';
 import { selectExhaustedSessionPartition } from './malformed-repartition-policy.js';
+import { isActiveMemorizeCheckpoint } from './memorize-controller-heartbeat.js';
 
 export const CATCH_UP_RUN_MANIFEST_SCHEMA_VERSION = 3;
 
 /** Pure validation for durable, crash-safe Memorize Chat checkpoints. */
 export function normalizeCatchUpCheckpoint(checkpoint) {
   if (!checkpoint) return null;
-  if (!['in_progress', 'awaiting_manual_resume', 'blocked_recovery_change_required'].includes(checkpoint.status)) {
+  if (!isActiveMemorizeCheckpoint(checkpoint.status)
+    && !['awaiting_manual_resume', 'blocked_recovery_change_required'].includes(checkpoint.status)) {
     const ledger = checkpoint.run_manifest?.obligation_ledger;
     if (checkpoint.status !== 'blocked_reconciliation_required'
       || !selectExhaustedSessionPartition(ledger, projectMemorizeObligationLedger(ledger).next_eligible_obligation)) return null;

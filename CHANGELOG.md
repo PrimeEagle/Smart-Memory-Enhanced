@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.117] - 2026-12-09
+
+- Fixed Memorize Chat getting stuck on **Repairing Incomplete Run** after a reboot or browser restart. Startup reconciles stale controller, transaction, and provider state and saves the repair before enabling Resume or sending more requests.
+- Resume preserves committed work, processes saved provider replies locally, and retries only unfinished work when no reply was saved. Requests that were registered but never sent do not count against the transmission limit.
+- Recovery supports unfinished runs with a backlog, reports repair-save failures explicitly, and uses a browser lock where available to avoid taking over a run owned by another tab.
+- Added integration coverage for interrupted Long-Term owner recovery, reuse of a retained reply, unsent requests, and a failed repair save.
+
 ## [0.9.116] - 2026-12-08
 
 - Replaced Memorize Chat's Cancel button with **Pause now** and **Stop after checkpoint**. Pause now abandons the in-flight reply; stopping after a checkpoint lets the current unit finish and save. Both preserve completed work and wait for manual Resume, even after reloading.

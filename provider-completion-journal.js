@@ -489,7 +489,13 @@ export function inspectProviderCompletionConsistency({ metadata, provider_audit,
     if (!entry) recordViolation({ code: 'terminal_attempt_missing_completion_journal',
       attempt_id: attempt.attempt_id, obligation_id: attempt.logical_obligation_id,
       source_range: attempt.source_range }, attempt);
-    else if (classifyJournalPersistence(entry, attempt.terminal_outcome) === 'unsettled') {
+    else if (attempt.terminal_outcome === 'response_retained_for_replay'
+      && entry.response_text != null && entry.logical_run_id === attempt.logical_run_id
+      && entry.source_fingerprint === attempt.source_fingerprint) {
+      // Observed transport completion is parked for downstream validation,
+      // not a terminal write that lacks a persistence receipt.
+      continue;
+    } else if (classifyJournalPersistence(entry, attempt.terminal_outcome) === 'unsettled') {
       recordViolation({ code: 'terminal_attempt_missing_persistence_disposition',
         attempt_id: attempt.attempt_id, obligation_id: attempt.logical_obligation_id,
         persistence_status: entry.persistence?.status ?? null,

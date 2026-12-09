@@ -13,7 +13,8 @@ import { deriveShortTermMissingPlanResumeEligibility } from '../shortterm-recove
 import { deriveRunStatus } from '../run-status-utils.js';
 import { retainResponseBeforeReceipt } from '../memorize-tier-pipeline.js';
 import { acknowledgeProviderCompletionLedger, recordProviderCompletion, exportProviderCompletionJournal, inspectProviderCompletionConsistency } from '../provider-completion-journal.js';
-import { settleOrphanedProviderAttempts, settleProviderTransportFailure } from '../provider-attempt-audit.js';
+import { beginProviderAttempt, markProviderAttemptDispatched, settleOrphanedProviderAttempts, settleProviderTransportFailure } from '../provider-attempt-audit.js';
+import { prepareMemorizeStartupRecovery, recoverMemorizeStartup, withMemorizeChatOwnership } from '../memorize-startup-recovery.js';
 import { aggregateMemorizeObligationParents, applyMemorizeLifecycleEvent, createMemorizeObligationLedger,
   projectMemorizeObligationLedger, recordMemorizeControllerExit,
   reconcileMemorizeLifecycleFromJournal, reconcileMemorizeRunningObligations } from '../memorize-obligation-ledger.js';
@@ -269,6 +270,124 @@ test('production summary transport preserves an explicitly bounded prompt on Mai
     boundedTransportSettings.source = 'main';
     delete globalThis.smeTestBoundedHostCall;
   }
+});
+
+function makeStartupFixture({ transmitted = true, retained = false, backlog = false, leased = false } = {}) {
+  const logical_run_id = 'startup-reboot-fixture';
+  const ledger = createMemorizeExecutionAggregate(logical_run_id);
+  const identity = { logical_run_id, obligation_id: 'longterm-owner-2520-2539',
+    tier: 'longterm', owner: '@multi-owner', source_range: { start: 2520, end: 2539 },
+    source_fingerprint: 'fnv1a-fixture' };
+  const metadata = { active_catchup_run_id: logical_run_id, safely_saved_records: ['preserved-sibling'],
+    catch_up_checkpoint: { run_id: logical_run_id,
+      status: backlog ? 'in_progress_with_recovery_backlog' : 'in_progress', next_source_offset: 2520,
+      controller_heartbeat: { terminal: false, controller_invocation_id: 'previous-page-run',
+        page_instance_id: 'previous-page', last_progress_at: 1000, page_owner_lease: leased },
+      transaction_lifecycle: { state: 'active', transaction_id: 'previous-write' },
+      run_manifest: { ...ensureCatchUpRunManifest({ run_id: logical_run_id }, { message_count: 9434 }),
+        obligation_ledger: ledger } } };
+  const attempt = beginProviderAttempt(metadata, { ...identity,
+    run_id: logical_run_id, logical_obligation_id: identity.obligation_id });
+  const event = (type) => assert.equal(applyMemorizeLifecycleEvent(ledger, identity, {
+    type, provider_attempt_id: attempt.attempt_id,
+  }).applied, true);
+  event('obligation_registered');
+  event('provider_attempt_registered');
+  if (transmitted) {
+    markProviderAttemptDispatched(metadata, attempt);
+    event('provider_attempt_started');
+  }
+  if (retained) recordProviderCompletion(metadata, attempt, {
+    provider_disposition: 'response_received', response_text: 'retained private provider reply',
+  });
+  return { metadata, attempt, identity };
+}
+
+for (const scenario of ['lost-response', 'registered-only', 'retained-response', 'backlog', 'closed-controller']) {
+  test(`startup saves the reboot repair before opening Resume: ${scenario}`, async () => {
+    const { metadata, attempt, identity } = makeStartupFixture({
+      transmitted: scenario !== 'registered-only', retained: scenario === 'retained-response', backlog: scenario === 'backlog',
+    });
+    if (scenario === 'closed-controller') {
+      metadata.catch_up_checkpoint.controller_heartbeat.terminal = true;
+      metadata.catch_up_checkpoint.status = 'awaiting_manual_resume';
+    }
+    let disk = structuredClone(metadata);
+    const context = { chatId: 'startup-recovery-test', chatMetadata: { [META_KEY]: structuredClone(disk) } };
+    const saveBefore = globalThis.smeTestSaveChat;
+    let writes = 0;
+    let failSave = true;
+    globalThis.smeTestSaveChat = async () => {
+      if (failSave) throw new Error('scripted startup save failure');
+      writes++;
+      disk = structuredClone(context.chatMetadata[META_KEY]);
+    };
+    const repair = () => recoverMemorizeStartup({
+      load: () => context.chatMetadata[META_KEY], at: 400000,
+      persist: async (proposal) => {
+        const tx = beginCatchUpTransaction(context, { phase: 'startup_recovery' });
+        context.chatMetadata[META_KEY] = proposal;
+        await saveChatMetadata(context);
+        await commitCatchUpTransaction(tx);
+      },
+    });
+    try {
+      await assert.rejects(repair(), /scripted startup save failure/);
+      assert.deepEqual(context.chatMetadata[META_KEY], disk);
+      assert.equal(evaluateCatchUpResumePreflight(disk.catch_up_checkpoint, disk).eligibility.eligible, false);
+      failSave = false;
+      assert.equal((await repair()).status, 'repaired');
+      assert.equal(writes, 1);
+      const { catch_up_checkpoint: checkpoint } = disk;
+      assert.equal(checkpoint.next_source_offset, 2520);
+      assert.deepEqual(disk.safely_saved_records, ['preserved-sibling']);
+      assert.equal(checkpoint.controller_heartbeat.terminal, true);
+      assert.equal(checkpoint.transaction_lifecycle.state, 'rolled_back');
+      const pending = checkpoint.run_manifest.obligation_ledger.obligations[identity.obligation_id];
+      assert.equal(pending.current_state, 'pending_recovery');
+      assert.equal((pending.budget_state.transmitted_attempt_ids ?? []).includes(attempt.attempt_id), scenario !== 'registered-only');
+      const audit = disk.live_memory_health.provider_attempt_audit;
+      assert.equal(audit.recent_attempts[0].transmission_started, scenario !== 'registered-only');
+      assert.equal(audit.recent_attempts[0].terminal_outcome, scenario === 'retained-response'
+        ? 'response_retained_for_replay' : scenario === 'registered-only'
+          ? 'cancelled_before_dispatch' : 'interrupted_completion_unknown');
+      const { eligibility, authority } = evaluateCatchUpResumePreflight(checkpoint, disk);
+      assert.equal(eligibility.eligible, true, JSON.stringify(authority.resume_blockers));
+      assert.equal(eligibility.next_eligible_action, scenario === 'retained-response'
+        ? 'apply_journaled_provider_completion' : 'dispatch_provider_request');
+      if (scenario === 'retained-response') assert.equal(disk.provider_completion_journal.entries[attempt.attempt_id].response_text,
+        'retained private provider reply');
+      const presentation = selectRecoveryPresentation({ checkpoint, resumeEligibility: eligibility,
+        recovery: { authoritative_recovery: authority }, manifest: checkpoint.run_manifest });
+      assert.equal(presentation.disabled, false);
+      assert.equal(presentation.auto_resume_eligible, true);
+      const compact = selectDiagnosticsProjection({ current: {
+        catch_up_recovery: projectCatchUpRecoveryDiagnostics({ metadata: disk }),
+        startup_recovery: checkpoint.startup_recovery,
+      } });
+      assert.equal(compact.startup_recovery.next_action, eligibility.next_eligible_action);
+      assert.equal(compact.committed_coverage.safely_committed_offset, 2520);
+      assert.equal((await repair()).status, 'not_needed');
+      assert.equal(writes, 1);
+    } finally { globalThis.smeTestSaveChat = saveBefore; }
+  });
+}
+
+test('startup ownership does not steal live work and checks an expired unleased owner again', async () => {
+  const { metadata } = makeStartupFixture({ leased: true });
+  const locks = { request: async (_key, options, operation) => {
+    assert.equal(options.ifAvailable, true);
+    return operation(null);
+  } };
+  const fromOtherTab = await withMemorizeChatOwnership(locks, 'chat',
+    () => assert.fail('repair cannot run while a different tab has the lease'));
+  assert.equal(fromOtherTab.status, 'ownership_busy');
+  assert.equal(prepareMemorizeStartupRecovery(metadata, { at: 2000, exclusive: true, runtimeBusy: true }).status, 'not_needed');
+  assert.equal(prepareMemorizeStartupRecovery(metadata, { at: 2000, exclusive: true }).status, 'repaired');
+  assert.deepEqual(prepareMemorizeStartupRecovery(metadata, { at: 2000 }), {
+    status: 'waiting_for_stale_owner', wait_ms: 299001,
+  });
+  assert.equal(prepareMemorizeStartupRecovery(metadata, { at: 302000 }).status, 'repaired');
 });
 
 test('saved Resume checkpoints agree across handler preflight, panel, and diagnostics', async () => {
@@ -838,7 +957,7 @@ for (const mode of ['no-update', 'record', 'receipt-failure', 'transport-failure
   'internal-session-retry-invalid-json-citations', 'journal-reconciliation',
   'journal-reconciliation-verifier-duplicate',
   'malformed-longterm-repartition', 'owner-coverage-resume', 'owner-no-update-resume', 'owner-budget-resume',
-  'owner-invalid-citation-resume', 'owner-outside-citation-resume', 'owner-graceful-checkpoint',
+  'owner-invalid-citation-resume', 'owner-outside-citation-resume', 'owner-graceful-checkpoint', 'owner-reboot-recovery',
   'response-save-failure', 'response-saved-interruption', 'response-shape-replay',
   'response-shape-citations', 'response-shape-citations-partial', 'response-citations-partial',
   'response-citations-none', 'response-citations-malformed', 'response-citations-provider-error',
@@ -868,6 +987,7 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
     : mode === 'owner-invalid-citation-resume' ? 'Long-Term native batch rejects a mixed-type citation and resumes only the affected owner'
     : mode === 'owner-outside-citation-resume' ? 'Long-Term native batch rejects an out-of-window citation and resumes only the affected owner'
     : mode === 'owner-graceful-checkpoint' ? 'Long-Term graceful stop saves the active action and does not dispatch its pending recovery'
+    : mode === 'owner-reboot-recovery' ? 'Long-Term reboot during targeted recovery preserves saved owner and resumes only the pending owner'
     : `real Long-Term adapter: ${mode}`, async () => {
   const rejectReceipt = mode === 'receipt-failure';
   const rejectTransport = mode === 'transport-failure';
@@ -1019,6 +1139,7 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
       const invalidCitation = mode === 'owner-invalid-citation-resume';
       const outsideCitation = mode === 'owner-outside-citation-resume';
       const gracefulCheckpoint = mode === 'owner-graceful-checkpoint';
+      const rebootRecovery = mode === 'owner-reboot-recovery';
       let stopRequested = false;
       globalThis.smeTestProviderCapabilities = { native_json_schema: true };
       const requiredOwners = ['A', 'B', 'C'];
@@ -1077,6 +1198,9 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
           }
           assert.deepEqual(owners, ['B']);
           assert.match(prompt, /OWNER COVERAGE RECOVERY:.*identify the numbered source evidence/);
+          if (rebootRecovery && requestedScopes.length === 2) {
+            throw Object.assign(new Error('page disappeared before the response'), { code: MEMORY_REQUEST_PAUSED });
+          }
           if (recoveredNoUpdate) return JSON.stringify({ records: [], no_update_owners: ['B'] });
           return JSON.stringify({ records: [
             { ...firstReply.records[1], source_indices: exhaustion ? [] : [3] },
@@ -1116,6 +1240,30 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
         assert.equal(action.next_action, eligibility.next_eligible_action);
         return runOwners({ owners: action.owner_subset, action: action.next_action, prior: capsule.owner_coverage });
       };
+      if (rebootRecovery) {
+        await assert.rejects(resume(), { code: MEMORY_REQUEST_PAUSED });
+        assert.equal(saved.ledger.obligations[firstLeaf.obligation_id].current_state, 'provider_running');
+        reload();
+        rollbackCatchUpTransaction(transaction);
+        metadata = context.chatMetadata[META_KEY];
+        metadata.catch_up_checkpoint = { ...checkpointFor(metadata), status: 'in_progress',
+          controller_heartbeat: { terminal: false, controller_invocation_id: 'owner-recovery',
+            last_progress_at: 1000, page_owner_lease: true } };
+        const repaired = await recoverMemorizeStartup({
+          load: () => metadata, exclusive: true,
+          persist: async (proposal) => {
+            transaction = beginCatchUpTransaction(context, { phase: 'startup_recovery' });
+            metadata = proposal;
+            metadata.ledger = metadata.catch_up_checkpoint.run_manifest.obligation_ledger;
+            context.chatMetadata[META_KEY] = metadata;
+            await saveChatMetadata(context);
+            await commitCatchUpTransaction(transaction);
+          },
+        });
+        assert.equal(repaired.authority.next_executable_action, 'recover_missing_owner_coverage');
+        assert.deepEqual(writeOwners, ['A']);
+        reload();
+      }
       const second = await resume();
       if (exhaustion) {
         assert.equal(second.kind, 'partial_recoverable');
@@ -1149,7 +1297,7 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
         assert.equal(metadata.ledger.obligations[work().obligation_id].budget_state.transmitted_attempt_ids.length, 3);
       } else {
         assert.equal(second.kind, recoveredNoUpdate ? 'complete_no_update' : 'complete');
-        assert.deepEqual(requestedScopes, [requiredOwners, ['B']]);
+        assert.deepEqual(requestedScopes, rebootRecovery ? [requiredOwners, ['B'], ['B']] : [requiredOwners, ['B']]);
         assert.deepEqual(writeOwners, recoveredNoUpdate ? ['A'] : ['A', 'B']);
         const leaf = saved.ledger.obligations[firstLeaf.obligation_id];
         assert.equal(leaf.checkpoint_eligible, true);
@@ -1864,9 +2012,19 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
           }
           rollbackCatchUpTransaction(transaction);
           metadata = structuredClone(saved);
-          settleOrphanedProviderAttempts(metadata, { logical_run_id });
-          metadata.ledger = reconcileMemorizeRunningObligations(metadata.ledger,
-            metadata.live_memory_health.provider_attempt_audit, metadata.provider_completion_journal).ledger;
+          if (mode === 'response-saved-interruption') {
+            metadata.catch_up_checkpoint.status = 'in_progress';
+            metadata.catch_up_checkpoint.run_manifest.obligation_ledger = metadata.ledger;
+            const repair = prepareMemorizeStartupRecovery(metadata, { at: Date.now() + 300001 });
+            assert.equal(repair.status, 'repaired');
+            assert.equal(repair.authority.provider_call_permitted, false);
+            metadata = repair.metadata;
+            metadata.ledger = metadata.catch_up_checkpoint.run_manifest.obligation_ledger;
+          } else {
+            settleOrphanedProviderAttempts(metadata, { logical_run_id });
+            metadata.ledger = reconcileMemorizeRunningObligations(metadata.ledger,
+              metadata.live_memory_health.provider_attempt_audit, metadata.provider_completion_journal).ledger;
+          }
           context = { ...context, chatMetadata: { [META_KEY]: metadata } };
           globalThis.smeTestExtractionContext = context;
           transaction = beginCatchUpTransaction(context, { page_instance_id: 'page:response-resumed' });

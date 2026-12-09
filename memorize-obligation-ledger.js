@@ -1352,21 +1352,24 @@ export function reconcileMemorizeRunningObligations(ledgerValue, providerAudit =
     .map((attempt) => [attemptObligationId(attempt), attempt]));
   const repairs = [];
   for (const obligation of Object.values(ledger.obligations)) {
-    if (obligation.current_state === 'provider_response_received') {
+    if (['provider_response_received', 'provider_running'].includes(obligation.current_state)) {
       const retained = findCurrentRunProviderCompletion({ provider_completion_journal: journal }, {
         logical_run_id: ledger.logical_run_id,
         attempt_id: obligation.provider_attempt_lineage.at(-1),
         obligation_leaf_id: obligation.obligation_id,
         source_fingerprint: obligation.source_fingerprint,
       })?.response_text != null;
-      obligation.current_state = 'pending_recovery';
-      obligation.checkpoint_eligible = false;
-      obligation.exact_reason_code = retained ? 'retained_provider_reply_pending_processing'
-        : 'provider_reply_not_durably_retained';
-      obligation.next_eligible_action = retained ? 'apply_journaled_provider_completion'
-        : 'dispatch_provider_request';
-      repairs.push({ obligation_id: obligation.obligation_id, reason_code: obligation.exact_reason_code });
-      continue;
+      if (obligation.current_state === 'provider_response_received'
+        || (retained && !runningAttempts.has(obligation.obligation_id))) {
+        obligation.current_state = 'pending_recovery';
+        obligation.checkpoint_eligible = false;
+        obligation.exact_reason_code = retained ? 'retained_provider_reply_pending_processing'
+          : 'provider_reply_not_durably_retained';
+        obligation.next_eligible_action = retained ? 'apply_journaled_provider_completion'
+          : 'dispatch_provider_request';
+        repairs.push({ obligation_id: obligation.obligation_id, reason_code: obligation.exact_reason_code });
+        continue;
+      }
     }
     if (obligation.current_state === 'provider_registered') {
       const registered = [...(providerAudit?.recent_attempts ?? [])].reverse()

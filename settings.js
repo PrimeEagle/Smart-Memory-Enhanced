@@ -160,9 +160,10 @@ import { createMemorizeDiagnosticsDownload } from './memorize-diagnostics-downlo
 import {
   updateMemorizeControllerHeartbeat,
   closeMemorizeControllerHeartbeat,
-  classifyStaleMemorizeController,
+  isActiveMemorizeCheckpoint,
   MEMORIZE_CONTROLLER_HEARTBEAT_SCHEMA_VERSION,
 } from './memorize-controller-heartbeat.js';
+import { hasUnsettledMemorizeStartup, recoverMemorizeStartup, withMemorizeChatOwnership } from './memorize-startup-recovery.js';
 import { createUnresolvedObligationSummary } from './memorize-domain-dtos.js';
 import { resetMemorizeRunMetadata } from './fresh-start-state.js';
 import {
@@ -301,8 +302,8 @@ import {
 } from './shortterm-recovery-utils.js';
 
 const SME_BUILD_IDENTITY = Object.freeze({
-  extension_version: '0.9.116',
-  build_fingerprint: 'sme-v0.9.116-checkpoint-stop-bounded-requests-r1',
+  extension_version: '0.9.117',
+  build_fingerprint: 'sme-v0.9.117-startup-ownership-recovery-r1',
   recovery_schema_version: SHORTTERM_RECOVERY_SCHEMA_VERSION,
   loaded_module_schema_versions: Object.freeze({
     shortterm_recovery: SHORTTERM_RECOVERY_SCHEMA_VERSION,
@@ -1972,7 +1973,6 @@ function showError(operation, err) {
 export function bindSettingsUI(ctrl) {
   const s = extension_settings[MODULE_NAME];
   const autoResumeAttemptedRunIds = new Set();
-  const healthRestartReconciledRunIds = new Set();
   // This is narrower than extractionRunning/compactionRunning, which are also
   // used by real-time and manual tier operations. Outcome cards describe the
   // terminal state of Memorize Chat and must not show a saved pre-resume
@@ -2160,8 +2160,8 @@ export function bindSettingsUI(ctrl) {
     catchUpSettingsSnapshotQueued = false;
     const context = getContext();
     const checkpoint = context?.chatMetadata?.[META_KEY]?.catch_up_checkpoint;
-    if (!checkpoint || !['in_progress', 'awaiting_manual_resume', 'blocked_recovery_change_required']
-      .includes(checkpoint.status)) return;
+    if (!checkpoint || (!isActiveMemorizeCheckpoint(checkpoint.status)
+      && !['awaiting_manual_resume', 'blocked_recovery_change_required'].includes(checkpoint.status))) return;
     const now = Date.now();
     const snapshot = snapshotMemorizeRunSettings(extension_settings[MODULE_NAME]);
     checkpoint.run_settings_snapshot = snapshot;
@@ -2259,84 +2259,73 @@ export function bindSettingsUI(ctrl) {
       () => evaluateShortTermResumeEligibility(checkpoint, context));
   };
 
-  const refreshCatchUpRecoveryUI = ({ autoResume = false } = {}) => {
-    const rawCheckpoint = getContext().chatMetadata?.[META_KEY]?.catch_up_checkpoint ?? null;
-    const liveMetadata = getContext().chatMetadata?.[META_KEY];
-    if (rawCheckpoint?.status === 'in_progress' && !ctrl.extractionRunning && !ctrl.compactionRunning
-      && !getActiveCatchUpTransactionSnapshot()) {
-      const audit = liveMetadata?.live_memory_health?.provider_attempt_audit;
-      const staleAudit = classifyStaleMemorizeController(rawCheckpoint.controller_heartbeat, {
-        stale_threshold_ms: 300000,
-        provider_running: (audit?.recent_attempts ?? []).some((item) =>
-          item.terminal_outcome === 'running' && item.transmission_started === true),
-        persistence_running: false, save_running: false, background_operation_running: false,
-        controller_executing: false, transaction_inspectable: true,
-      });
-      if (staleAudit.stale && rawCheckpoint.run_manifest?.obligation_ledger) {
-        const repaired = reconcileMemorizeRunningObligations(
-          rawCheckpoint.run_manifest.obligation_ledger, audit, liveMetadata?.provider_completion_journal);
-        rawCheckpoint.run_manifest.obligation_ledger = repaired.ledger;
-        const staleCoverage = liveMetadata?.catch_up_diagnostics?.extractionCoverage ?? {};
-        const staleJournalReconciliation = reconcileMemorizeLifecycleFromJournal(
-          rawCheckpoint.run_manifest.obligation_ledger, {
-            logical_run_id: rawCheckpoint.run_manifest.logical_run_id,
-            journal: liveMetadata?.provider_completion_journal,
-            provider_attempts: audit,
-            coverage_records: Object.values(staleCoverage)
-              .flatMap((tier) => tier?.records ?? []),
-            checkpoint_before: rawCheckpoint.next_source_offset,
-            source_message_count: rawCheckpoint.run_manifest?.source_window?.message_count,
-            chunk_size: CATCH_UP_CHUNK_SIZE,
-          });
-        rawCheckpoint.run_manifest.obligation_ledger = staleJournalReconciliation.ledger;
-        reconcileImpossibleLiveHealth(liveMetadata, audit);
-        const transactionId = rawCheckpoint.transaction_lifecycle?.transaction_id ?? null;
-        if (rawCheckpoint.transaction_lifecycle?.state === 'active') {
-          rawCheckpoint.transaction_lifecycle = {
-            ...rawCheckpoint.transaction_lifecycle,
-            state: 'stale_controller_reconciled', terminal_disposition: 'rolled_back_to_last_durable_checkpoint',
-            exact_reason_code: 'stale_controller_no_active_operation', settled_at: Date.now(),
-          };
-        }
-        const interruptedPhase = rawCheckpoint.controller_heartbeat?.phase ?? 'source_extraction';
-        closeMemorizeControllerHeartbeat(rawCheckpoint, null, {
-          classification: 'stale_controller_reconciled', reason_code: 'stale_controller_no_active_operation',
+  let startupRepair = null;
+  const refreshCatchUpRecoveryUI = ({ autoResume = false, skipStartupRepair = false } = {}) => {
+    const context = getContext();
+    const metadata = context.chatMetadata?.[META_KEY];
+    const rawCheckpoint = metadata?.catch_up_checkpoint ?? null;
+    const scope = pageRunScope(context);
+    const activeTransaction = getActiveCatchUpTransactionSnapshot();
+    if (!skipStartupRepair && !ctrl.extractionRunning && !ctrl.compactionRunning
+      && !activeTransaction && hasUnsettledMemorizeStartup(metadata)) {
+      const runId = rawCheckpoint.run_id;
+      if (!startupRepair || startupRepair.scope !== scope || startupRepair.runId !== runId) {
+        const repair = { scope, runId, autoResume, status: 'repairing' };
+        startupRepair = repair;
+        const owned = ({ exclusive }) => recoverMemorizeStartup({
+          exclusive,
+          runtimeBusy: ctrl.extractionRunning || ctrl.compactionRunning
+            || Boolean(getActiveCatchUpTransactionSnapshot()),
+          load: () => pageRunScope() === scope ? getContext().chatMetadata?.[META_KEY] : null,
+          persist: async (proposal, saved) => {
+            if (pageRunScope() !== scope || context.chatMetadata?.[META_KEY] !== saved) {
+              throw new Error('The active chat changed before startup repair could be saved.');
+            }
+            const checkpoint = proposal.catch_up_checkpoint;
+            const marker = scope ? readPageRunMarker(localStorage, scope) : null;
+            reconcilePageRunInstance(proposal, checkpoint, marker, pageInstanceId, Date.now(),
+              { startupEvidence: browserStartupEvidence });
+            const transaction = beginCatchUpTransaction(context, {
+              phase: 'startup_recovery', logical_run_id: checkpoint.run_manifest.logical_run_id,
+            });
+            try {
+              context.chatMetadata[META_KEY] = proposal;
+              await saveChatMetadata(context);
+              await commitCatchUpTransaction(transaction);
+            } finally {
+              if (transaction.state === 'active') rollbackCatchUpTransaction(transaction);
+            }
+          },
+          interruptionReason: 'page_instance_replaced_cause_unavailable',
         });
-        const staleAuthority = deriveMemorizeRecoveryAuthority({
-          checkpoint: rawCheckpoint,
-          ledger: rawCheckpoint.run_manifest.obligation_ledger,
-          provider_audit: audit,
-          provider_completion_journal: liveMetadata?.provider_completion_journal,
-          controller_heartbeat: rawCheckpoint.controller_heartbeat,
-          transaction_lifecycle: rawCheckpoint.transaction_lifecycle,
-          checkpoint_status: rawCheckpoint.status,
+        withMemorizeChatOwnership(globalThis.navigator?.locks, scope, owned).then((result) => {
+          if (startupRepair !== repair) return;
+          if (pageRunScope() !== scope) { startupRepair = null; return; }
+          repair.status = result.status;
+          if (result.status === 'waiting_for_stale_owner') {
+            window.setTimeout(() => {
+              if (startupRepair !== repair) return;
+              startupRepair = null;
+              if (pageRunScope() !== scope) return;
+              refreshCatchUpRecoveryUI({ autoResume: repair.autoResume });
+            }, result.wait_ms);
+          } else if (result.status !== 'ownership_busy') {
+            startupRepair = null;
+            refreshCatchUpRecoveryUI({ autoResume: repair.autoResume, skipStartupRepair: true });
+            updateLiveMemoryHealthUI();
+            refreshRunOutcomeUI();
+            return;
+          }
+          refreshCatchUpRecoveryUI({ skipStartupRepair: true });
+        }).catch((error) => {
+          console.warn(`[${MODULE_NAME}] Could not save Memorize Chat startup repair:`, error);
+          if (startupRepair !== repair) return;
+          if (pageRunScope() !== scope) { startupRepair = null; return; }
+          repair.status = 'save_failed';
+          refreshCatchUpRecoveryUI({ skipStartupRepair: true });
         });
-        const staleResumeEligibility = {
-          eligible: staleAuthority.resume_eligible,
-          mode: staleAuthority.resume_eligible ? 'provider_resume' : 'blocked',
-          reason_code: staleAuthority.resume_eligible ? 'exact_recovery_action_available'
-            : staleAuthority.resume_blockers[0]?.reason_code,
-          next_eligible_action: staleAuthority.next_executable_action,
-          obligation_id: staleAuthority.pending_obligation?.obligation_id ?? null,
-          provider_call_required: staleAuthority.provider_call_permitted,
-        };
-        recordMemorizeControllerExit(rawCheckpoint.run_manifest.obligation_ledger, {
-          controller_invocation_id: rawCheckpoint.controller_heartbeat?.controller_invocation_id
-            ?? `stale:${transactionId ?? rawCheckpoint.run_id}`,
-          logical_run_id: rawCheckpoint.run_manifest.logical_run_id ?? rawCheckpoint.run_id,
-          attempt_number: rawCheckpoint.controller_heartbeat?.attempt_number ?? null,
-          page_instance_id: rawCheckpoint.controller_heartbeat?.page_instance_id ?? null,
-          phase: interruptedPhase,
-          active_transaction_id: transactionId, active_transaction_state: 'stale_controller_reconciled',
-          classification: 'stale_controller_reconciled', reason_code: 'stale_controller_no_active_operation',
-          resumable: staleResumeEligibility.eligible,
-          next_eligible_action: staleResumeEligibility.next_eligible_action,
-        });
-        rawCheckpoint.status = staleResumeEligibility.eligible
-          ? 'awaiting_manual_resume' : 'blocked_recovery_change_required';
-        rawCheckpoint.updated_at = Date.now();
-        saveChatMetadata(getContext()).catch((error) => console.warn(
-          `[${MODULE_NAME}] Could not persist stale-controller reconciliation:`, error));
+      } else {
+        startupRepair.autoResume ||= autoResume;
       }
     }
     const checkpoint = normalizeCatchUpCheckpoint(rawCheckpoint);
@@ -2346,6 +2335,21 @@ export function bindSettingsUI(ctrl) {
       $resume.find('span').first().text(label);
       $resume.attr('title', title);
     };
+    if (startupRepair?.scope === scope && startupRepair.runId === rawCheckpoint?.run_id) {
+      const status = startupRepair.status;
+      const message = status === 'save_failed'
+        ? 'Recovery could not save the repaired checkpoint. The original checkpoint was kept. Reload this chat to retry.'
+        : status === 'ownership_busy'
+          ? 'Memorize Chat is owned by another tab. Reload this chat after that tab stops the run.'
+          : status === 'waiting_for_stale_owner'
+            ? 'Waiting for the previous controller’s recent heartbeat to expire before checking saved work. No provider request is sent.'
+            : 'Checking the last saved checkpoint before enabling Resume. No provider request is sent.';
+      $resume.prop('disabled', true);
+      setResumeLabel(status === 'save_failed' ? 'Recovery Save Failed'
+        : status === 'ownership_busy' ? 'Run Owned by Another Tab' : 'Checking Saved Run', message);
+      $status.text(message).show();
+      return;
+    }
     if (!checkpoint) {
       const recovery = summarizeCatchUpCheckpoint(rawCheckpoint);
       const presentation = selectRecoveryPresentation({
@@ -2357,9 +2361,6 @@ export function bindSettingsUI(ctrl) {
       else $status.hide().empty();
       return;
     }
-    const context = getContext();
-    const metadata = context.chatMetadata?.[META_KEY];
-    const activeTransaction = getActiveCatchUpTransactionSnapshot();
     const checkpointRecovery = projectCatchUpRecoveryDiagnostics({
       metadata, providerSummary: summarizeProviderAttemptAudit(metadata), transactionState: activeTransaction,
       evaluateShortTerm: () => evaluateShortTermResumeEligibility(checkpoint, context),
@@ -2374,27 +2375,6 @@ export function bindSettingsUI(ctrl) {
     }
     const transactionLocked = Boolean(activeTransaction);
     const running = Boolean(ctrl.extractionRunning || ctrl.compactionRunning || transactionLocked);
-    if (!running && checkpoint.status === 'in_progress' && pageRunScope()) {
-      const metadata = getContext().chatMetadata?.[META_KEY];
-      const priorMarker = readPageRunMarker(localStorage, pageRunScope());
-      const transition = reconcilePageRunInstance(metadata, checkpoint, priorMarker, pageInstanceId, Date.now(), { startupEvidence: browserStartupEvidence });
-      if (transition.reason !== 'same_page_instance') {
-        updateActivePageMarker(checkpoint, null, 'recovery_pending');
-        saveChatMetadata(getContext()).catch((error) => console.warn(`[${MODULE_NAME}] Could not persist page-run lifecycle:`, error));
-      }
-    }
-    if (!running && checkpoint.status === 'in_progress' && !healthRestartReconciledRunIds.has(checkpoint.run_id)) {
-      const lifecycle = getContext().chatMetadata?.[META_KEY]?.page_run_lifecycle;
-      const latestTransition = lifecycle?.retained_transitions?.at(-1);
-      const interruptionReason = latestTransition?.to_page_instance_id === pageInstanceId
-        ? latestTransition.outcome : 'unclassified_page_interruption';
-      reconcileInterruptedExtractionEvents(getContext().chatMetadata?.[META_KEY], checkpoint, { reason: interruptionReason });
-      healthRestartReconciledRunIds.add(checkpoint.run_id);
-      // Persist the classification before auto-resume creates linked replay
-      // events. This save contains no provider or chat content.
-      saveChatMetadata(getContext()).catch((error) => console.warn(`[${MODULE_NAME}] Could not persist restart health reconciliation:`, error));
-      updateLiveMemoryHealthUI();
-    }
     const presentation = selectRecoveryPresentation({
       checkpoint, recovery: checkpointRecovery, manifest: checkpointRecovery.logical_run ?? {},
       resumeEligibility: checkpointRecovery.resume_preflight,
@@ -2407,7 +2387,13 @@ export function bindSettingsUI(ctrl) {
       && !autoResumeAttemptedRunIds.has(checkpoint.run_id)) {
       autoResumeAttemptedRunIds.add(checkpoint.run_id);
       window.setTimeout(() => {
-        if (!getResumableCatchUpCheckpoint() || ctrl.extractionRunning || ctrl.compactionRunning) return;
+        const current = getResumableCatchUpCheckpoint();
+        if (pageRunScope() !== scope || current?.run_id !== checkpoint.run_id
+          || ctrl.extractionRunning || ctrl.compactionRunning
+          || !evaluateResumePreflight(current).eligibility.eligible) {
+          autoResumeAttemptedRunIds.delete(checkpoint.run_id);
+          return;
+        }
         $('#sme_catch_up').data('smeResumeRequested', true).trigger('click');
       }, 400);
     }
@@ -2914,7 +2900,7 @@ export function bindSettingsUI(ctrl) {
     // evidence about the still-active run. Prefer its scoped session report.
     const completedRun = activeRunId && activeRunId === sessionReportRunId
       ? latestExportDiagnostics : metadata.catch_up_diagnostics ?? latestExportDiagnostics;
-    if (completedRun?.diagnostics_detail === 'compact') {
+    if (completedRun?.diagnostics_detail === 'compact' && !activeRunId) {
       return selectDiagnosticsProjection({ completedRun });
     }
     const liveMemoryHealth = metadata.live_memory_health ? exportLiveMemoryHealth(metadata) : null;
@@ -2930,6 +2916,9 @@ export function bindSettingsUI(ctrl) {
     const recovery = projectCatchUpRecoveryDiagnostics({ metadata,
       providerSummary: liveProviderSummary, transactionState,
       evaluateShortTerm: () => evaluateShortTermResumeEligibility(metadata.catch_up_checkpoint) });
+    const startupRecoveryEvidence = startupRepair && startupRepair.scope === pageRunScope()
+      && startupRepair.runId === activeRunId ? { status: startupRepair.status }
+      : metadata.catch_up_checkpoint?.startup_recovery ?? null;
     const liveLogicalRun = recovery.logical_run ?? completedRun?.logical_run ?? null;
     const centralMalformedRecovery = buildCentralMalformedRecoverySummary(
       liveProviderSummary ?? completedRun?.provider_attempt_audit,
@@ -2937,7 +2926,7 @@ export function bindSettingsUI(ctrl) {
       liveLogicalRun,
       liveLedger,
     );
-    if (completedRun) {
+    if (completedRun && completedRun.diagnostics_detail !== 'compact') {
       // Keep live, incremental health alongside an existing historical report.
       // This clone makes the export path strictly read-only.
       return selectDiagnosticsProjection({ completedRun, current: {
@@ -2945,6 +2934,7 @@ export function bindSettingsUI(ctrl) {
         compaction_request_audit: completedRun.compaction_request_audit
           ? reconcileShortTermSegmentLedger(completedRun.compaction_request_audit) : null,
         live_memory_health: liveMemoryHealth, catch_up_recovery: recovery,
+        startup_recovery: startupRecoveryEvidence,
         provider_completion_journal: {
           ...exportProviderCompletionJournal(metadata), reconciliation: currentCompletionConsistency,
         },
@@ -2969,6 +2959,7 @@ export function bindSettingsUI(ctrl) {
       manual_idempotence: manualIdempotence,
       live_memory_health: liveMemoryHealth,
       catch_up_recovery: recovery,
+      startup_recovery: startupRecoveryEvidence,
       provider_attempt_audit: liveProviderSummary,
       authoritative_obligation_ledger: liveLedger
         ? projectMemorizeObligationLedger(liveLedger) : null,
@@ -4978,7 +4969,17 @@ export function bindSettingsUI(ctrl) {
     $('#sme_catch_up').data('smeResumeRequested', true).trigger('click');
   });
 
-  const memorizeRunEngine = createMemorizeRunEngine();
+  const memorizeRunEngine = createMemorizeRunEngine({
+    withOwnership: (operation) => {
+      const scope = pageRunScope();
+      return withMemorizeChatOwnership(globalThis.navigator?.locks, scope,
+        () => pageRunScope() === scope ? operation() : undefined);
+    },
+    onOwnershipBusy: () => {
+      $('#sme_catch_up').removeData('smeResumeRequested');
+      toastr.warning('Memorize Chat is owned by another tab.', 'Smart Memory Enhanced');
+    },
+  });
   bindMemorizeRunEngine($('#sme_catch_up'), memorizeRunEngine, async function () {
     if (ctrl.extractionRunning || ctrl.compactionRunning) {
       toastr.warning('An extraction is already running.', 'Smart Memory Enhanced', { timeOut: 3000 });
@@ -4986,6 +4987,7 @@ export function bindSettingsUI(ctrl) {
     }
     const resumeRequested = $(this).data('smeResumeRequested') === true;
     $(this).removeData('smeResumeRequested');
+    if (startupRepair?.scope === pageRunScope()) return;
     const characterName = ctrl.getSelectedCharacterName();
     if (!characterName) {
       toastr.warning('No character is active.', 'Smart Memory Enhanced', { timeOut: 3000 });
@@ -5654,6 +5656,9 @@ export function bindSettingsUI(ctrl) {
         };
       }
       checkpoint.status = 'in_progress';
+      updateMemorizeControllerHeartbeat(checkpoint, controllerRuntime, {
+        page_owner_lease: Boolean(globalThis.navigator?.locks?.request && pageRunScope(catchUpContext)),
+      });
       checkpoint.updated_at = Date.now();
       checkpoint.next_source_offset = resumeOffset;
       catchUpContext.chatMetadata[META_KEY].catch_up_checkpoint = checkpoint;

@@ -5,6 +5,7 @@ import { observeMemorizeDiagnostics } from './memorize-diagnostic-boundary.js';
 import { deriveRunStatus, normalizeRunStatusReport } from './run-status-utils.js';
 import { assertSerializableDomain } from './serializable-domain.js';
 import { isOperatorMemorizeStop } from './memorize-stop-control.js';
+import { isActiveMemorizeCheckpoint } from './memorize-controller-heartbeat.js';
 
 const cloneProjectionValue = (value) => {
   if (Array.isArray(value)) return value.map((item) => cloneProjectionValue(item));
@@ -155,7 +156,7 @@ export function selectRecoveryPresentation(input = {}) {
   return Object.freeze({ visible: true, disabled, label, title, status_text,
     auto_resume_eligible: !disabled
       && !intentionallyStopped
-      && ['in_progress', 'awaiting_manual_resume'].includes(checkpoint.status) });
+      && (isActiveMemorizeCheckpoint(checkpoint.status) || checkpoint.status === 'awaiting_manual_resume') });
 }
 
 /**

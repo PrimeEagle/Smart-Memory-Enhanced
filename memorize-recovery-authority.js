@@ -8,6 +8,7 @@ import { projectMemorizeKernelStatus } from './memorize-execution-kernel.js';
 import { hasSessionActionHandler } from './session-action-controller.js';
 import { assessMemorizeProviderDispatch, countMemorizeLeafTransmissions } from './memorize-provider-policy.js';
 import { REPARTITION_SESSION_WINDOW } from './malformed-repartition-policy.js';
+import { isActiveMemorizeCheckpoint } from './memorize-controller-heartbeat.js';
 
 /** Only unfinished, plan-driven Short-Term work needs the specialized preflight. */
 function requiresShortTermRecovery(finalization) {
@@ -91,7 +92,7 @@ export function deriveMemorizeRecoveryAuthority(input = {}) {
       ?? (sourceTraversalPending ? 'continue_source_traversal'
         : finalizationPending ? 'continue_finalization' : null));
   const transactionContradiction = transaction?.state === 'active' && !liveController
-    || terminalTransactionStates.has(transaction?.state) && input.checkpoint_status === 'in_progress';
+    || terminalTransactionStates.has(transaction?.state) && isActiveMemorizeCheckpoint(input.checkpoint_status);
   const activeTransaction = transaction?.state === 'active' ? transaction : null;
   const base = deriveMemorizeResumeEligibility({
     ledger, projection, provider_audit: providerAudit,
@@ -194,7 +195,7 @@ export function deriveMemorizeRecoveryAuthority(input = {}) {
     invariants: {
       closed_controller_owns_no_running_attempt: !orphanedRunning.length,
       rolled_back_transaction_has_no_in_progress_checkpoint: !(
-        terminalTransactionStates.has(transaction?.state) && input.checkpoint_status === 'in_progress'),
+        terminalTransactionStates.has(transaction?.state) && isActiveMemorizeCheckpoint(input.checkpoint_status)),
       one_action_or_exact_blocker: Boolean(exactAction) || blockers.length > 0,
       ui_controller_resume_agreement: true,
     },
