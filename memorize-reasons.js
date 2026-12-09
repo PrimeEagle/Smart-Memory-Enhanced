@@ -19,6 +19,8 @@ export const MEMORIZE_REASON_CATEGORIES = Object.freeze({
 const DEFINITIONS = [
   ['completed', 'completion', false, null],
   ['manual_cancel', 'operator', false, null],
+  ['manual_pause_now', 'operator', false, null],
+  ['manual_stop_at_checkpoint', 'operator', false, null],
   ['already_running', 'operator', false, null],
   ['recovery_request_budget_reached_with_pending_children', 'recovery', true, 'dispatch_provider_request'],
   ['recovery_stage_ladder_exhausted', 'recovery', true, 'dispatch_provider_request'],

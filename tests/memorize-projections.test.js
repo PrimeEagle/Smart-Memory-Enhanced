@@ -1,10 +1,57 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createMemorizeStopControl, createMemoryRequestQueue, MEMORY_REQUEST_PAUSED,
+  MEMORIZE_PAUSE_NOW, MEMORIZE_STOP_AT_CHECKPOINT, selectMemorizeSourceChunk } from '../memorize-stop-control.js';
 import { createMemorizeDiagnosticsDownload } from '../memorize-diagnostics-download.js';
 import { selectMemorizeResumePreflight } from '../memorize-recovery-authority.js';
 import { deriveShortTermMissingPlanResumeEligibility } from '../shortterm-recovery-utils.js';
 import { normalizeRunStatusReport } from '../run-status-utils.js';
 import { selectDiagnosticsProjection, selectRecoveryPresentation, selectRunOutcomePresentation } from '../memorize-projections.js';
+
+test('operator stops stay paused after reload and the immediate stop can supersede the graceful stop', () => {
+  const stop = createMemorizeStopControl();
+  assert.equal(stop.request(MEMORIZE_STOP_AT_CHECKPOINT), true);
+  assert.equal(stop.request(MEMORIZE_PAUSE_NOW), true);
+  assert.equal(stop.request(MEMORIZE_STOP_AT_CHECKPOINT), false);
+  for (const terminal_reason_code of [MEMORIZE_PAUSE_NOW, MEMORIZE_STOP_AT_CHECKPOINT]) {
+    const checkpoint = JSON.parse(JSON.stringify({ status: 'awaiting_manual_resume',
+      run_manifest: { terminal_reason_code }, next_source_offset: 2 }));
+    const presentation = selectRecoveryPresentation({ checkpoint, recovery: {},
+      manifest: { source_window: { message_count: 4 } }, resumeEligibility: { eligible: true } });
+    assert.equal(presentation.disabled, false);
+    assert.equal(presentation.auto_resume_eligible, false);
+  }
+});
+
+test('immediate pause detaches an unabortable reply without allowing another provider request to overlap', async () => {
+  const queue = createMemoryRequestQueue(() => 2);
+  let finishAbandoned;
+  const abandoned = queue.enqueue(() => new Promise((resolve) => { finishAbandoned = resolve; }));
+  const pause = assert.rejects(abandoned, { code: MEMORY_REQUEST_PAUSED });
+  queue.pause();
+  await pause; // The old transport has not resolved.
+  await assert.rejects(queue.enqueue(() => assert.fail('provider dispatched while paused')), { code: MEMORY_REQUEST_PAUSED });
+  queue.resume();
+  let resumed = false;
+  const reply = queue.enqueue(async () => { resumed = true; return 'fresh reply'; });
+  assert.equal(resumed, false);
+  finishAbandoned('old reply that may not be applied');
+  assert.equal(await reply, 'fresh reply');
+  assert.equal(resumed, true);
+});
+
+test('shorter source windows honor token and count caps but preserve existing root identities', () => {
+  const messages = Array.from({ length: 35 }, (_, index) => ({ __sme_original_index: index * 2 }));
+  const existing = [{ source_range: { start: 10, end: 48 } }];
+  const select = (offset, measure, obligations = []) =>
+    selectMemorizeSourceChunk(messages, offset, obligations, () => measure, 10000).chunk;
+  assert.equal(select(0, 1).length, 12);
+  assert.equal(select(0, 1000).length, 3);
+  assert.equal(select(0, 5000).length, 1);
+  assert.equal(select(0, 1, existing).at(-1).__sme_original_index, 8);
+  assert.deepEqual(select(5, 1000, existing).map((message) => message.__sme_original_index),
+    messages.slice(5, 25).map((message) => message.__sme_original_index));
+});
 
 test('run outcome projection is pure and deterministic', () => {
   const report = { run_status: { lifecycle_status: 'completed', outcome_status: 'completed_clean', severity: 'success', label: 'Completed', icon: 'check', notice_count: 0, recovered_error_count: 0, unresolved_error_count: 0, status_reason_codes: [], completion_evidence: { committed_message_count: 20 } } };

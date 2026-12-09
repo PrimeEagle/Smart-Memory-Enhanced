@@ -4,6 +4,7 @@ import { deriveRecoveryStageEligibility, RECOVERY_IMPLEMENTATION_VERSION, RECOVE
 import { classifyOwnerApplicability } from './owner-applicability.js';
 import { describeProviderTransportFailure } from './provider-dispatch-boundary.js';
 import { structuredCitationContract, validateStructuredCitations } from './structured-memory-citations.js';
+import { MEMORY_REQUEST_PAUSED } from './memorize-stop-control.js';
 import { isMalformedPartitionReason, MAXIMUM_MALFORMED_SPLIT_DEPTH,
   MINIMUM_MALFORMED_CHILD_MESSAGES } from './malformed-repartition-policy.js';
 
@@ -937,6 +938,7 @@ export async function recoverMalformedTaggedOutput({
         responseLength, task: `${tier}-malformed-response-repair`,
       });
     } catch (error) {
+      if (error?.code === MEMORY_REQUEST_PAUSED) throw error;
       finishAttempt(attempt, { terminal_outcome: 'provider_failure', recoverable: true,
         transport_failure: describeProviderTransportFailure(error),
         recovery_stage: 'compact_response_repair', final_disposition: 'repair_provider_failure' });
@@ -987,6 +989,7 @@ export async function recoverMalformedTaggedOutput({
         responseLength, task: `${tier}-malformed-changed-dimension-regeneration`,
       });
     } catch (error) {
+      if (error?.code === MEMORY_REQUEST_PAUSED) throw error;
       finishAttempt(attempt, { terminal_outcome: 'provider_failure', recoverable: true,
         transport_failure: describeProviderTransportFailure(error),
         recovery_stage: 'changed_dimension_regeneration', final_disposition: 'regeneration_provider_failure' });
@@ -1087,6 +1090,7 @@ export async function recoverMalformedTaggedOutput({
           providerConstraints: structuredRequest.providerConstraints,
         });
       } catch (error) {
+        if (error?.code === MEMORY_REQUEST_PAUSED) throw error;
         finishAttempt(attempt, { terminal_outcome: 'provider_failure', recoverable: true,
           transport_failure: describeProviderTransportFailure(error),
           recovery_stage: 'structured_json_regeneration', final_disposition: 'structured_json_provider_failure' });
@@ -1225,6 +1229,7 @@ export async function recoverMalformedTaggedOutput({
         task: `${tier}-malformed-minimal-record-regeneration`,
       });
     } catch (error) {
+      if (error?.code === MEMORY_REQUEST_PAUSED) throw error;
       finishAttempt(attempt, { terminal_outcome: 'provider_failure', recoverable: false,
         transport_failure: describeProviderTransportFailure(error),
         recovery_stage: 'minimal_record_regeneration', final_disposition: 'minimal_record_provider_failure',
@@ -1317,6 +1322,7 @@ export async function recoverMalformedTaggedOutput({
           task: `${tier}-fragment-decision-regeneration`,
         });
       } catch (error) {
+        if (error?.code === MEMORY_REQUEST_PAUSED) throw error;
         finishAttempt(attempt, { terminal_outcome: 'provider_failure', recoverable: true,
           transport_failure: describeProviderTransportFailure(error),
           recovery_stage: 'fragment_decision_regeneration',
@@ -1445,6 +1451,7 @@ export async function recoverMalformedTaggedOutput({
           providerConstraints: requestPlan.providerConstraints,
         });
       } catch (error) {
+        if (error?.code === MEMORY_REQUEST_PAUSED) throw error;
         finishAttempt(attempt, { terminal_outcome: 'provider_failure', recoverable: false,
           transport_failure: describeProviderTransportFailure(error),
           recovery_stage: 'single_source_unit_regeneration', recovery_ladder_terminal: true,
@@ -1519,6 +1526,7 @@ export async function recoverMalformedTaggedOutput({
             shape = analyzeMalformedResponse(unitResponse, { tier });
             unitResult = parseSingleSourceUnitResponse(unitResponse, { tier, parse });
           } catch (error) {
+            if (error?.code === MEMORY_REQUEST_PAUSED) throw error;
             finishAttempt(attempt, { terminal_outcome: 'provider_failure', recoverable: false,
               transport_failure: describeProviderTransportFailure(error),
               recovery_stage: 'single_source_contract_enforcement', recovery_ladder_terminal: true,

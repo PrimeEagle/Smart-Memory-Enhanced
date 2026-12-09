@@ -57,6 +57,7 @@ import { invalidateUnifiedCache } from './unified-inject.js';
 import { MACRO_NAMES, setMacroContent, isMacroActive } from './macros.js';
 import { reportTierTrimStats } from './trim-stats.js';
 import { applyPromptOverride, PROMPT_TASKS } from './prompt-config.js';
+import { MEMORY_REQUEST_PAUSED } from './memorize-stop-control.js';
 
 export const SHORTTERM_COMPACTION_PROMPT_SHAPE_VERSION = 'shortterm-compaction-v3';
 
@@ -101,6 +102,7 @@ async function summarizeInBoundedPasses(messages, initialSummary, storedMemories
   recoveryInputFraction = 1,
   recoveryPlan = null,
   stopAfterRecoveryPlanCommit = false,
+  shouldStopAfterPass = null, maxSourceMessages = Infinity, maxSourceTokens = Infinity,
 } = {}) {
   const fullInputBudget = getMemoryInputBudget(responseLength);
   const inputBudget = Math.max(256, Math.floor(fullInputBudget * Math.min(1, Math.max(0.2, Number(recoveryInputFraction) || 1))));
@@ -112,6 +114,9 @@ async function summarizeInBoundedPasses(messages, initialSummary, storedMemories
   let recoveryPlanPending = Boolean(recoveryPlan);
   let consumedRecoveryPlan = null;
   let recoveryPlanCommitCompleted = false;
+  let stoppedAtCheckpoint = false;
+  const sourceTokenCount = (items) => items.reduce((total, item) =>
+    total + estimateTokens(`${item.name}: ${item.mes}`), 0);
   const compactFingerprint = compactionDiagnosticFingerprint;
   const sourceEvidence = (items, prompt, outputTokens) => {
     const indices = items.map((item) => Number(item.__sme_compaction_source_index)).filter(Number.isInteger);
@@ -145,7 +150,7 @@ async function summarizeInBoundedPasses(messages, initialSummary, storedMemories
   };
 
   const summarizeChunk = async (partitionDepth = 0) => {
-    if (!chunk.length) return;
+    if (!chunk.length || stoppedAtCheckpoint || shouldCancel?.()) return;
     const consumingRecoveryPlan = recoveryPlanPending;
     const completedChunk = chunk;
     const prompt = buildPromptFor(chunk);
@@ -272,6 +277,7 @@ async function summarizeInBoundedPasses(messages, initialSummary, storedMemories
         const secondHalf = completedChunk.slice(midpoint);
         chunk = firstHalf;
         await summarizeChunk(partitionDepth + 1);
+        if (stoppedAtCheckpoint || shouldCancel?.()) return;
         chunk = secondHalf;
         await summarizeChunk(partitionDepth + 1);
         if (partitionDepth === 0) consumedRecoveryPlan = null;
@@ -283,6 +289,7 @@ async function summarizeInBoundedPasses(messages, initialSummary, storedMemories
       successfulAdaptation = 'increased_output_reserve';
     }
     if (!response?.trim()) throw new Error('Compaction provider returned an empty response after one bounded retry.');
+    if (shouldCancel?.()) return;
     rollingSummary = formatSummary(response);
     chunk = [];
     // A normal pass contains complete source messages. An exceptionally long
@@ -298,17 +305,19 @@ async function summarizeInBoundedPasses(messages, initialSummary, storedMemories
         provider_terminal_outcome: 'completed', segment_terminal_outcome: 'committed',
       });
       if (consumingRecoveryPlan) recoveryPlanCommitCompleted = true;
+      stoppedAtCheckpoint = shouldStopAfterPass?.() === true;
     }
     if (partitionDepth === 0) consumedRecoveryPlan = null;
   };
 
   const pending = [...messages];
   while (pending.length) {
-    if (shouldCancel?.()) return rollingSummary;
+    if (stoppedAtCheckpoint || shouldCancel?.()) return rollingSummary;
     const message = pending.shift();
     const candidate = [...chunk, message];
     const candidatePrompt = buildPromptFor(candidate);
-    if (chunk.length && plannedMaxMessages && candidate.length > plannedMaxMessages) {
+    const messageLimit = recoveryPlanPending ? plannedMaxMessages ?? Infinity : maxSourceMessages;
+    if (chunk.length && candidate.length > messageLimit) {
       await summarizeChunk();
       if (stopAfterRecoveryPlanCommit && recoveryPlanCommitCompleted) return rollingSummary;
       pending.unshift(message);
@@ -318,13 +327,15 @@ async function summarizeInBoundedPasses(messages, initialSummary, storedMemories
     // exact range against the full safe provider budget before returning to
     // the ordinary fractional recovery budget for later segments.
     const candidateInputBudget = recoveryPlanPending ? fullInputBudget : inputBudget;
-    if (chunk.length && estimateTokens(candidatePrompt) > candidateInputBudget) {
+    const exceedsInput = (items, prompt) => estimateTokens(prompt) > candidateInputBudget
+      || (!recoveryPlanPending && sourceTokenCount(items) > maxSourceTokens);
+    if (chunk.length && exceedsInput(candidate, candidatePrompt)) {
       await summarizeChunk();
       if (stopAfterRecoveryPlanCommit && recoveryPlanCommitCompleted) return rollingSummary;
       pending.unshift(message);
       continue;
     }
-    if (!chunk.length && estimateTokens(candidatePrompt) > candidateInputBudget) {
+    if (!chunk.length && exceedsInput(candidate, candidatePrompt)) {
       // Preserve an exceptionally long message by splitting it into the
       // largest safe prefix and an ordered remainder. This avoids both a
       // provider context overflow and silently discarding part of the chat.
@@ -335,7 +346,7 @@ async function summarizeInBoundedPasses(messages, initialSummary, storedMemories
       while (low <= high) {
         const middle = Math.floor((low + high) / 2);
         const partial = { ...message, mes: text.slice(0, middle) };
-        if (estimateTokens(buildPromptFor([partial])) <= candidateInputBudget) {
+        if (!exceedsInput([partial], buildPromptFor([partial]))) {
           safeLength = middle;
           low = middle + 1;
         } else {
@@ -424,7 +435,13 @@ export async function shouldCompact() {
  * rather than rewriting it from scratch.
  * @returns {Promise<string|null>} The formatted summary, or null on failure.
  */
-export async function runCompaction({ includeLastMessage = false, checkpointEachPass = false, onPassCommitted = null, shouldCancel = null, onRequestState = null, recoveryInputFraction = 1, recoveryPlan = null, stopAfterRecoveryPlanCommit = false } = {}) {
+export async function runCompaction({ includeLastMessage = false, checkpointEachPass = false, onPassCommitted = null, shouldCancel = null, onRequestState = null, recoveryInputFraction = 1, recoveryPlan = null, stopAfterRecoveryPlanCommit = false,
+  shouldStopAfterPass = null, maxSourceMessages = Infinity, maxSourceTokens = Infinity } = {}) {
+  let stoppedAtCheckpoint = false;
+  const afterDurablePass = () => {
+    stoppedAtCheckpoint = checkpointEachPass && shouldStopAfterPass?.() === true;
+    return stoppedAtCheckpoint;
+  };
   const settings = extension_settings[MODULE_NAME];
   const context = getContext();
 
@@ -613,7 +630,8 @@ export async function runCompaction({ includeLastMessage = false, checkpointEach
         existingSummary,
         storedMemories,
         settings.compaction_response_length || 2000,
-        { onPassCommitted: persistBoundedPass, shouldCancel, onRequestState, recoveryInputFraction, recoveryPlan, stopAfterRecoveryPlanCommit },
+        { onPassCommitted: persistBoundedPass, shouldCancel, onRequestState, recoveryInputFraction, recoveryPlan, stopAfterRecoveryPlanCommit,
+          shouldStopAfterPass: afterDurablePass, maxSourceMessages, maxSourceTokens },
       );
     } else {
       // Full compaction: first time or fresh chat with no existing summary.
@@ -631,7 +649,8 @@ export async function runCompaction({ includeLastMessage = false, checkpointEach
           'No earlier events have been summarized yet.',
           storedMemories,
           responseLength,
-          { onPassCommitted: persistBoundedPass, shouldCancel, onRequestState, recoveryInputFraction, recoveryPlan, stopAfterRecoveryPlanCommit },
+          { onPassCommitted: persistBoundedPass, shouldCancel, onRequestState, recoveryInputFraction, recoveryPlan, stopAfterRecoveryPlanCommit,
+            shouldStopAfterPass: afterDurablePass, maxSourceMessages, maxSourceTokens },
         );
       } else {
         raw = await generateMemorySummarize(applyPromptOverride(buildSummaryPrompt(storedMemories), PROMPT_TASKS.COMPACTION), {
@@ -642,6 +661,7 @@ export async function runCompaction({ includeLastMessage = false, checkpointEach
       }
     }
 
+    if (stoppedAtCheckpoint || shouldCancel?.()) return meta.summary ?? null;
     if (!raw || raw.trim() === '') return null;
 
     // One recovered plan is one durable transaction. Its bounded-pass
@@ -675,7 +695,7 @@ export async function runCompaction({ includeLastMessage = false, checkpointEach
 
     return summary;
   } catch (err) {
-    console.error('[Smart Memory Enhanced] Compaction failed:', err);
+    if (err?.code !== MEMORY_REQUEST_PAUSED) console.error('[Smart Memory Enhanced] Compaction failed:', err);
     throw err;
   }
 }

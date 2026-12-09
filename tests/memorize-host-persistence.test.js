@@ -32,11 +32,14 @@ import { selectMemorizeRecoveryAction } from '../memorize-recovery-capsule.js';
 import { buildMemorizeControllerExit, captureMemorizePrimaryFailure,
   createMemorizeControllerRuntime } from '../memorize-controller-runtime.js';
 import { deriveMemorizeResumeProgress, snapshotMemorizeResumeProgress } from '../memorize-resume-progress.js';
+import { createMemoryRequestQueue, MEMORY_REQUEST_PAUSED } from '../memorize-stop-control.js';
+import { createMemorizeRecoveryScheduler } from '../memorize-recovery-scheduler.js';
 
 const transactionUrl = new URL('../catchup-transaction.js', import.meta.url).href;
 const longtermRuntimeUrl = new URL('../multi-owner-longterm-runtime.js', import.meta.url).href;
 const sessionRuntimeUrl = new URL('../session.js', import.meta.url).href;
 const compactionRuntimeUrl = new URL('../compaction.js', import.meta.url).href;
+const memoryTransportUrl = new URL('../generate.js', import.meta.url).href;
 const scenesRuntimeUrl = new URL('../scenes.js', import.meta.url).href;
 const registryRuntimeUrl = new URL('../graph-migration.js', import.meta.url).href;
 const loggingUrl = new URL('../logging.js', import.meta.url).href;
@@ -124,6 +127,21 @@ test('finalization publishes the settled Resume decision over the provisional ex
 });
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
+    if (context.parentURL === memoryTransportUrl) {
+      if (specifier === '../../../../script.js') return stub(
+        `export const generateRaw = options => globalThis.smeTestBoundedHostCall('raw', options);
+         export const generateQuietPrompt = options => globalThis.smeTestBoundedHostCall('quiet', options);
+         export const getMaxContextSize = () => 64000, getRequestHeaders = () => ({}), saveSettingsDebounced = () => {};`);
+      if (specifier === '../../../extensions.js') return stub(
+        `export const extension_settings = globalThis.smeTestBoundedTransportSettings ?? {};
+         export const getContext = () => globalThis.smeTestBoundedHostCall('context');`);
+      if (specifier === '../../../../scripts/reasoning.js') return stub(
+        'export const reasoning_templates = [], parseReasoningFromString = () => null;');
+      if (specifier === '../../shared.js') return stub(
+        `export const isWebLlmSupported = () => true;
+         export const generateWebLlmChatPrompt = (messages, options) => globalThis.smeTestBoundedHostCall('webllm', { messages, options });
+         export const ConnectionManagerRequestService = {};`);
+    }
     if (context.parentURL === scenesRuntimeUrl) {
       if (specifier === '../../../../script.js') return stub(
         'export const setExtensionPrompt = () => {}, extension_prompt_types = {}, extension_prompt_roles = {};');
@@ -220,7 +238,38 @@ const { extractSessionMemories } = await import(sessionRuntimeUrl);
 const { runCompaction } = await import(compactionRuntimeUrl);
 const { detectSceneBreakAIBatch } = await import(scenesRuntimeUrl);
 const { saveCharacterEntityRegistry, loadCharacterEntityRegistry } = await import(registryRuntimeUrl);
+const boundedTransportSettings = { source: 'main', provider_request_delay_ms: -1 };
+globalThis.smeTestBoundedTransportSettings = { [MODULE_NAME]: boundedTransportSettings };
+const { generateMemorySummarize } = await import(memoryTransportUrl);
 hooks.deregister();
+delete globalThis.smeTestBoundedTransportSettings;
+
+test('production summary transport preserves an explicitly bounded prompt on Main and WebLLM', async () => {
+  const calls = [];
+  globalThis.smeTestBoundedHostCall = (kind, options) => {
+    assert.notEqual(kind, 'context', 'bounded compaction must not read or append the full chat history');
+    calls.push({ kind, options });
+    return 'Bounded summary.';
+  };
+  try {
+    const chatMessages = [];
+    await generateMemorySummarize('Bounded source excerpt.', { chatMessages, responseLength: 650 });
+    assert.deepEqual(calls.shift(), { kind: 'raw', options: {
+      prompt: [{ role: 'user', content: 'Bounded source excerpt.' }],
+      instructOverride: true, quietToLoud: false, responseLength: 650, trimNames: false,
+    } });
+    await generateMemorySummarize('Unbounded ordinary summary.');
+    assert.equal(calls.shift().kind, 'quiet');
+    boundedTransportSettings.source = 'webllm';
+    await generateMemorySummarize('Bounded WebLLM excerpt.', { chatMessages, responseLength: 650 });
+    assert.deepEqual(calls.shift(), { kind: 'webllm', options: {
+      messages: [{ role: 'user', content: 'Bounded WebLLM excerpt.' }], options: { max_tokens: 650 },
+    } });
+  } finally {
+    boundedTransportSettings.source = 'main';
+    delete globalThis.smeTestBoundedHostCall;
+  }
+});
 
 test('saved Resume checkpoints agree across handler preflight, panel, and diagnostics', async () => {
   const messages = Array.from({ length: 738 }, (_, __sme_original_index) => ({ __sme_original_index }));
@@ -592,7 +641,8 @@ for (const boundary of ['checkpoint', 'commit']) {
   });
 }
 
-test('Short-Term production compaction commits serializable summary identity and reloads only the uncommitted tail', async () => {
+for (const stopMode of ['crash', 'stop-after-checkpoint', 'pause-now']) {
+test(`Short-Term production compaction reloads only the uncommitted tail after ${stopMode}`, async () => {
   const logical_run_id = 'shortterm-finalization';
   const messages = Array.from({ length: 8 }, (_, index) => ({
     name: 'Narrator', mes: `fixture-marker-${index} ${'filler sentence. '.repeat(95)}`,
@@ -612,15 +662,29 @@ test('Short-Term production compaction commits serializable summary identity and
   const interruption = new Error('interrupt after first durable Short-Term pass');
   let tx;
   globalThis.smeTestExtractionContext = context;
-  globalThis.smeTestCompactionBudget = 1350;
+  globalThis.smeTestCompactionBudget = stopMode === 'crash' ? 1350 : 64000;
   globalThis.smeTestSaveChat = async () => { disk = JSON.parse(JSON.stringify(context.chatMetadata[META_KEY])); };
-  globalThis.smeTestCompactionProvider = async (prompt, { task }) => {
+  const providerQueue = createMemoryRequestQueue(() => 2);
+  let finishDetached;
+  let signalDetachedStart;
+  const detachedStarted = new Promise((resolve) => { signalDetachedStart = resolve; });
+  globalThis.smeTestCompactionProvider = (prompt, { task }) => providerQueue.enqueue(async () => {
     assert.equal(task, 'shortterm_compaction');
     requests.push([...prompt.matchAll(/fixture-marker-(\d+)/g)].map((match) => Number(match[1])));
+    if (stopMode === 'pause-now' && requests.length === 1) {
+      return new Promise((resolve) => { finishDetached = resolve; signalDetachedStart(); });
+    }
     return 'A durable, grounded summary of the conversation so far.';
-  };
+  });
   const begin = () => beginCatchUpTransaction(context, { phase: 'shortterm_extraction', logical_run_id });
+  let stopped = false;
   const run = (interrupt = false) => runCompaction({ includeLastMessage: true, checkpointEachPass: true,
+    maxSourceMessages: stopMode === 'crash' ? Infinity : 2,
+    shouldCancel: () => stopped,
+    shouldStopAfterPass: () => {
+      stopped = interrupt && stopMode === 'stop-after-checkpoint';
+      return stopped;
+    },
     onPassCommitted: async (pass) => {
       const meta = context.chatMetadata[META_KEY];
       const receipt = meta.durable_persistence_receipts.at(-1);
@@ -633,7 +697,7 @@ test('Short-Term production compaction commits serializable summary identity and
       assert.deepEqual(disk.shortterm_summary_identity, meta.shortterm_summary_identity);
       assert.equal(disk.shortterm_compaction_checkpoint.summary_end, pass.summary_end);
       committedBoundaries.push(pass.summary_end);
-      if (interrupt) throw interruption;
+      if (interrupt && stopMode === 'crash') throw interruption;
     },
   });
   try {
@@ -642,7 +706,31 @@ test('Short-Term production compaction commits serializable summary identity and
     assert.equal(authority.next_executable_action, 'continue_finalization');
     assert.equal(authority.source_traversal_pending, false);
     tx = begin();
-    await assert.rejects(run(true), (error) => error === interruption);
+    if (stopMode === 'pause-now') {
+      const interrupted = assert.rejects(run(), { code: MEMORY_REQUEST_PAUSED });
+      await detachedStarted;
+      providerQueue.pause();
+      await interrupted;
+      assert.equal(context.chatMetadata[META_KEY].summaryEnd, undefined);
+      assert.deepEqual(committedBoundaries, []);
+      rollbackCatchUpTransaction(tx);
+      providerQueue.resume();
+      tx = begin();
+      const resumed = run();
+      assert.deepEqual(requests, [[0, 1]]);
+      finishDetached('A stale result that must never be persisted.');
+      assert.ok(await resumed);
+      await commitCatchUpTransaction(tx);
+      assert.deepEqual(requests.slice(1).flat(), messages.map((_, index) => index));
+      assert.doesNotMatch(disk.summary, /stale result/);
+      return;
+    }
+    if (stopMode === 'crash') await assert.rejects(run(true), (error) => error === interruption);
+    else {
+      assert.ok(await run(true));
+      assert.deepEqual(requests, [[0, 1]]);
+      assert.equal(disk.summaryEnd, 2, 'do not publish a whole-chat summary on graceful stop');
+    }
     const firstBoundary = disk.summaryEnd;
     const firstIdentity = disk.shortterm_summary_identity;
     assert.ok(firstBoundary > 0 && firstBoundary < messages.length);
@@ -653,6 +741,7 @@ test('Short-Term production compaction commits serializable summary identity and
     const { eligibility } = evaluateCatchUpResumePreflight(restored, context.chatMetadata[META_KEY],
       () => assert.fail('ordinary Short-Term compaction resumes from the committed summary, not a recovery plan'));
     assert.equal(eligibility.next_eligible_action, 'continue_finalization');
+    stopped = false;
     tx = begin();
     assert.ok(await run());
     await commitCatchUpTransaction(tx);
@@ -674,6 +763,7 @@ test('Short-Term production compaction commits serializable summary identity and
       globalThis.smeTestCompactionProvider, globalThis.smeTestCompactionBudget] = previous;
   }
 });
+}
 
 for (const boundary of ['checkpoint', 'commit']) {
   test(`group save HTTP 500 during ${boundary} preserves the previous boundary and original error`, async () => {
@@ -748,7 +838,7 @@ for (const mode of ['no-update', 'record', 'receipt-failure', 'transport-failure
   'internal-session-retry-invalid-json-citations', 'journal-reconciliation',
   'journal-reconciliation-verifier-duplicate',
   'malformed-longterm-repartition', 'owner-coverage-resume', 'owner-no-update-resume', 'owner-budget-resume',
-  'owner-invalid-citation-resume', 'owner-outside-citation-resume',
+  'owner-invalid-citation-resume', 'owner-outside-citation-resume', 'owner-graceful-checkpoint',
   'response-save-failure', 'response-saved-interruption', 'response-shape-replay',
   'response-shape-citations', 'response-shape-citations-partial', 'response-citations-partial',
   'response-citations-none', 'response-citations-malformed', 'response-citations-provider-error',
@@ -777,6 +867,7 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
     : mode === 'owner-budget-resume' ? 'Long-Term exhausted leaf does not advertise Resume or dispatch, even as an original request'
     : mode === 'owner-invalid-citation-resume' ? 'Long-Term native batch rejects a mixed-type citation and resumes only the affected owner'
     : mode === 'owner-outside-citation-resume' ? 'Long-Term native batch rejects an out-of-window citation and resumes only the affected owner'
+    : mode === 'owner-graceful-checkpoint' ? 'Long-Term graceful stop saves the active action and does not dispatch its pending recovery'
     : `real Long-Term adapter: ${mode}`, async () => {
   const rejectReceipt = mode === 'receipt-failure';
   const rejectTransport = mode === 'transport-failure';
@@ -927,6 +1018,8 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
       const recoveredNoUpdate = mode === 'owner-no-update-resume';
       const invalidCitation = mode === 'owner-invalid-citation-resume';
       const outsideCitation = mode === 'owner-outside-citation-resume';
+      const gracefulCheckpoint = mode === 'owner-graceful-checkpoint';
+      let stopRequested = false;
       globalThis.smeTestProviderCapabilities = { native_json_schema: true };
       const requiredOwners = ['A', 'B', 'C'];
       const range = { start: 0, end: 19 };
@@ -978,7 +1071,10 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
             type: 'array', minItems: 1, items: { type: 'integer', minimum: 0, maximum: 19 },
           });
           assert.match(prompt, /numbered excerpt \(0–19\)/);
-          if (requestedScopes.length === 1) return JSON.stringify(firstReply);
+          if (requestedScopes.length === 1) {
+            stopRequested = gracefulCheckpoint;
+            return JSON.stringify(firstReply);
+          }
           assert.deepEqual(owners, ['B']);
           assert.match(prompt, /OWNER COVERAGE RECOVERY:.*identify the numbered source evidence/);
           if (recoveredNoUpdate) return JSON.stringify({ records: [], no_update_owners: ['B'] });
@@ -988,7 +1084,20 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
           ], no_update_owners: [] });
         },
       });
-      const first = await runOwners({ owners: requiredOwners, action: 'dispatch_provider_request' });
+      let first;
+      if (gracefulCheckpoint) {
+        const schedule = await createMemorizeRecoveryScheduler().runOutcomes({
+          cancelled: () => stopRequested, maximum_attempts: 3,
+          execute: async ({ action }) => {
+            first = await runOwners({ owners: requiredOwners, action });
+            return first;
+          },
+        });
+        assert.equal(schedule.decision, 'cancelled');
+        assert.deepEqual(requestedScopes, [requiredOwners]);
+      } else {
+        first = await runOwners({ owners: requiredOwners, action: 'dispatch_provider_request' });
+      }
       assert.equal(first.kind, 'partial_recoverable');
       assert.deepEqual(writeOwners, ['A']);
       const work = () => selectMemorizeSourceTierWork(metadata.ledger, range, ['longterm']).longterm.obligation;

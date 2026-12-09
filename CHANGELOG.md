@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.116] - 2026-12-08
+
+- Replaced Memorize Chat's Cancel button with **Pause now** and **Stop after checkpoint**. Pause now abandons the in-flight reply; stopping after a checkpoint lets the current unit finish and save. Both preserve completed work and wait for manual Resume, even after reloading.
+- Late replies from providers that cannot abort are ignored. A resumed run on the same page waits for the abandoned request to settle before sending a new one.
+- New Long-Term and Session source windows and Short-Term summary passes use smaller batches so there is less work between checkpoints. Existing recovery ranges and the configured Short-Term output budget are preserved.
+- Main API and WebLLM no longer append the active chat to an already bounded Short-Term summary prompt. Added integration coverage for both stop modes, exact resume boundaries, and bounded provider prompts.
+
 ## [0.9.115] - 2026-12-08
 
 - Fixed a Memorize Chat failure where the structured output schema allowed Long-Term records with empty source citations. Long-Term and Session JSON extraction now require at least one integer citation within the supplied source window.

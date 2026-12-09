@@ -4,6 +4,7 @@ import { createCompactFailureDiagnostics, createFullDiagnosticsExport }
 import { observeMemorizeDiagnostics } from './memorize-diagnostic-boundary.js';
 import { deriveRunStatus, normalizeRunStatusReport } from './run-status-utils.js';
 import { assertSerializableDomain } from './serializable-domain.js';
+import { isOperatorMemorizeStop } from './memorize-stop-control.js';
 
 const cloneProjectionValue = (value) => {
   if (Array.isArray(value)) return value.map((item) => cloneProjectionValue(item));
@@ -120,6 +121,7 @@ export function selectRecoveryPresentation(input = {}) {
   const finalizationText = finalization?.completed_phase_count
     ? ` ${finalization.completed_phase_count} finalization phase${finalization.completed_phase_count === 1 ? '' : 's'} are safely committed${finalization.active_phase ? `; retrying ${formatIdentifier(finalization.active_phase, 'pending phase')}` : ''}.` : '';
   const operatorActionRequired = resumeEligibility.eligible !== true;
+  const intentionallyStopped = isOperatorMemorizeStop(checkpoint.run_manifest?.terminal_reason_code);
   const reconstructing = resumeEligibility.decision === 'reconstruct_successor_from_committed_boundary';
   const providerText = authority?.next_executable_action === 'repartition_session_window'
     ? ' Resume first splits the exhausted Session window locally. Only the new child windows can send requests.'
@@ -133,7 +135,7 @@ export function selectRecoveryPresentation(input = {}) {
     : reconstructing ? 'Resume From Safe Boundary' : 'Resume Incomplete Run';
   const title = running
     ? transactionLocked ? `Resume is unavailable until stale transaction ${transaction.transaction_id} is safely rolled back.`
-      : 'This incomplete Memorize Chat run has already resumed automatically. Use Cancel only if you want to stop it.'
+      : 'This incomplete Memorize Chat run has already resumed. Use Pause now or Stop after checkpoint to stop it.'
     : operatorActionRequired ? `Resume is blocked: ${formatIdentifier(resumeEligibility.reason, 'recovery change required')}.`
       : reconstructing ? 'Rebuild the missing successor plan from the safely committed Short-Term boundary without repeating the prior segment.'
         : 'Resume the last incomplete Memorize Chat run from its last safely committed chunk.';
@@ -149,9 +151,10 @@ export function selectRecoveryPresentation(input = {}) {
       : `Resumed automatically — processing continues; ${progressText}${attemptText} (${rangeText}). Later safe work remains preserved while mandatory backlog recovery blocks finalization.${finalizationText}${providerText}`
     : operatorActionRequired ? `Resume is blocked (${formatIdentifier(resumeEligibility.decision, 'blocked')}: ${formatIdentifier(resumeEligibility.reason, 'recovery change required')}). Safely completed work remains preserved.`
       : reconstructing ? `Short-Term progress is safely committed. Resume will reconstruct the missing successor plan at the committed boundary without regenerating the prior segment.${finalizationText}`
-        : `Incomplete Memorize Chat run available: ${progressText}${attemptText} (${rangeText}). Later safe work remains preserved. ${resumeScope}${authorityText}${finalizationText}${providerText}`;
+        : `${intentionallyStopped ? 'Memorize Chat paused; waiting for manual Resume' : 'Incomplete Memorize Chat run available'}: ${progressText}${attemptText} (${rangeText}). Later safe work remains preserved. ${resumeScope}${authorityText}${finalizationText}${providerText}`;
   return Object.freeze({ visible: true, disabled, label, title, status_text,
     auto_resume_eligible: !disabled
+      && !intentionallyStopped
       && ['in_progress', 'awaiting_manual_resume'].includes(checkpoint.status) });
 }
 

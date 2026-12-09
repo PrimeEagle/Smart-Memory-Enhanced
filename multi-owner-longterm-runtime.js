@@ -3,6 +3,7 @@ import { MODULE_NAME, META_KEY } from './constants.js';
 import { estimateTokens } from './constants.js';
 import { generateMemoryExtract, getMemoryProviderCapabilities, getMemoryRequestBudget }
   from './generate.js';
+import { MEMORY_REQUEST_PAUSED } from './memorize-stop-control.js';
 import { applyDirectProvenance } from './grounding.js';
 import { parseExtractionOutput } from './parsers.js';
 import { buildMultiOwnerLongtermPrompt, dispatchMultiOwnerLongtermBatch,
@@ -227,6 +228,7 @@ export async function extractAndStoreMultiOwnerMemories(
       partition = batch.partition;
     }
   } catch (error) {
+    if (error?.code === MEMORY_REQUEST_PAUSED) throw error;
     if (!journalReplayMode && !transportRejected) throw fail(error);
     error.sme_origin ??= journalReplayMode ? 'internal_invariant' : 'provider_transport';
     error.sme_request_diagnostics ??= {};
@@ -328,6 +330,7 @@ export async function extractAndStoreMultiOwnerMemories(
           let childAdded = 0;
           const childSchedule = await createMemorizeRecoveryScheduler().runOutcomes({
             maximum_attempts: Math.max(1, Number(settings.provider_max_retries ?? 5) + 1),
+            cancelled: options.shouldStopBeforeNextAction,
             execute: async ({ action, attempt_index: recoveryAttempt }) => {
               const childOwners = childOwnerCoverage?.owners_requiring_recovery?.length
                 ? childOwnerCoverage.owners_requiring_recovery : owners;

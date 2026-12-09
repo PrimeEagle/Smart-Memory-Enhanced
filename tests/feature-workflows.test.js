@@ -22,7 +22,7 @@ test('compaction uses the context-window guard for both first and incremental su
   assert.match(compaction, /async function summarizeInBoundedPasses/);
   assert.match(compaction, /const inputBudget = getMemoryInputBudget\(responseLength\)/);
   assert.match(compaction, /candidateInputBudget = recoveryPlanPending \? fullInputBudget : inputBudget/);
-  assert.match(compaction, /estimateTokens\(candidatePrompt\) > candidateInputBudget/);
+  assert.match(compaction, /estimateTokens\(prompt\) > candidateInputBudget/);
   assert.match(compaction, /Preserve an exceptionally long message by splitting it/);
   assert.match(compaction, /let low = 1/);
   assert.match(compaction, /pending\.unshift\(\{ \.\.\.message, mes: remainder/);
@@ -798,7 +798,7 @@ test('developer tooling exposes a provider-free canonical idempotence check', ()
   assert.match(settings, /#sme_run_idempotence_check'\)\.prop\('disabled', true\)/);
   assert.match(settings, /#sme_run_idempotence_check'\)\.prop\('disabled', false\)/);
   assert.match(settings, /renderIdempotenceResult\(savedResult\);\s*\$\('#sme_export_diagnostics'\)\.prop\('disabled', !getExportableDiagnostics\(\)\);/s);
-  assert.match(settings, /ctrl\.extractionRunning = false;\s*ctrl\.compactionRunning = false;\s*catchUpUiRunning = false;\s*ctrl\.catchUpCancelled = false;\s*ctrl\.catchUpStopReason = null;\s*await cleanupMemorizeRuntime\(controllerRuntime/s);
+  assert.match(settings, /ctrl\.extractionRunning = false;\s*ctrl\.compactionRunning = false;\s*catchUpUiRunning = false;[\s\S]*?ctrl\.catchUpCancelled = false;\s*ctrl\.catchUpStopReason = null;\s*await cleanupMemorizeRuntime\(controllerRuntime/s);
   assert.match(settings, /Every catch-up needs one local stabilization audit/);
   assert.match(settings, /automatic_post_catchup_stabilization/);
   assert.match(settings, /automatic_stabilization_hash_timeline/);
@@ -1608,10 +1608,10 @@ test('Memorize Chat cancellation aborts active memory work and preserves the pri
   const generate = read('generate.js');
   const settings = read('settings.js');
   assert.match(generate, /memoryCancellationEpoch/);
-  assert.match(generate, /while \(requestQueue\.length\) requestQueue\.shift\(\)\.resolve\(''\)/);
+  assert.match(generate, /requestQueue\.pause\(\);\s*abortCurrentMemoryGeneration\(\);/);
   assert.match(generate, /if \(cancellationEpoch !== memoryCancellationEpoch\) return ''/);
-  assert.match(settings, /abortCurrentMemoryGeneration\(\);\s*\/\/ Direct-fetch sources are aborted immediately/);
-  assert.match(settings, /if \(ctrl\.catchUpCancelled\) \{\s*settleActiveRunTransaction\(ctrl\.catchUpStopReason \?\? 'chunk_cancelled'\);\s*break;/);
+  assert.match(settings, /releasePausedProviderQueue = pauseCurrentMemoryGeneration\(\)/);
+  assert.match(settings, /if \(stopBeforeNextSourceAction\(\)\) \{\s*settleActiveRunTransaction\(ctrl\.catchUpStopReason \?\? 'chunk_cancelled'\);\s*checkpoint = controllerRuntime\.checkpoint \?\? checkpoint;\s*break;/);
   assert.match(settings, /extractArcs\(allMessages, characterName, \(\) => ctrl\.catchUpCancelled/);
   assert.match(settings, /if \(!ctrl\.catchUpCancelled && settings\.compaction_enabled\)/);
   assert.match(settings, /generateProfiles\(name, \(\) => ctrl\.catchUpCancelled/);
@@ -1684,7 +1684,7 @@ test('Memorize Chat checkpoints only committed chunks and exposes guarded recove
   assert.match(settings, /full cumulative coverage confirmed/);
   assert.match(settings, /source_message_count: Math\.max\(0, total - resumeOffset\)/);
   assert.match(settings, /timing_scope: 'current_attempt_plus_finalization_only'/);
-  assert.match(projections, /Incomplete Memorize Chat run available:/);
+  assert.match(projections, /Incomplete Memorize Chat run available/);
   assert.match(shortTermRecovery, /Resumed Automatically/);
   assert.match(projections, /Resumed automatically — processing continues/);
   assert.match(settings, /let catchUpUiRunning = false/);
@@ -1797,7 +1797,7 @@ test('compaction empty retries retain privacy-safe transport evidence and resume
   assert.match(settings, /pending_tail_start/);
   assert.match(settings, /finalization_phase_resumable: Number\.isInteger\(shorttermCheckpoint\?\.summary_end\)/);
   assert.match(settings, /!resumableFinalizationFailure\) await commitFinalizationPhase\('shortterm_extraction'\)/);
-  assert.match(settings, /terminalReasonCode = resumableFinalizationFailure/);
+  assert.match(settings, /terminalReasonCode = isOperatorMemorizeStop\(ctrl\.catchUpStopReason\) \? ctrl\.catchUpStopReason\s*:\s*resumableFinalizationFailure/);
 });
 
 test('context-limited empty compaction partitions input and refuses exhausted equivalent resumes', () => {
@@ -1823,7 +1823,7 @@ test('persisted Short-Term recovery plans control effective provider input and e
   const compaction = read('compaction.js');
   const settings = read('settings.js');
   assert.match(compaction, /plannedMaxMessages/);
-  assert.match(compaction, /candidate\.length > plannedMaxMessages/);
+  assert.match(compaction, /recoveryPlanPending \? plannedMaxMessages \?\? Infinity : maxSourceMessages/);
   assert.match(compaction, /Persisted Short-Term recovery plan does not match the effective provider input/);
   assert.match(compaction, /effective_source_fingerprint/);
   assert.match(compaction, /actual_request_signature/);
@@ -1970,7 +1970,8 @@ test('incomplete source tiers pause safely and block definitive final reconcilia
   assert.match(settings, /blocked_by: 'source_extraction'/);
   assert.match(settings, /invalidatePrematureFinalization\(checkpoint\)/);
   assert.match(settings, /Memorize Chat paused safely because one memory tier is incomplete/);
-  assert.match(settings, /ctrl\.catchUpStopReason = 'manual_cancel'/);
+  assert.match(settings, /ctrl\.catchUpStopReason = MEMORIZE_PAUSE_NOW/);
+  assert.match(settings, /ctrl\.catchUpStopReason = MEMORIZE_STOP_AT_CHECKPOINT/);
 });
 
 test('source-tier coverage becomes complete only after a terminal parse or persistence outcome', () => {

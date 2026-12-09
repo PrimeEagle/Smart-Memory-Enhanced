@@ -52,6 +52,7 @@ import {
 } from './extraction-window-utils.js';
 import { classifyOpenAiResponseEnvelope } from './provider-response-utils.js';
 import { cloneSerializableDomain } from './serializable-domain.js';
+import { createMemoryRequestQueue, MEMORY_REQUEST_PAUSED } from './memorize-stop-control.js';
 import {
   inspectOpenAiSsePayload,
   summarizeOpenAiStreamEvents,
@@ -74,24 +75,33 @@ function getGenerationBudget() {
 }
 
 /**
- * Holds the AbortController for the currently running Ollama or OpenAI-compat
- * fetch, or null when no external generation is in progress. This is module-level
+ * Holds AbortControllers for in-flight Ollama and OpenAI-compatible fetches.
+ * This is module-level
  * rather than per-call so index.js can cancel it from outside the call stack via
  * abortCurrentMemoryGeneration() when a swipe is requested.
  */
-let memoryAbortController = null;
+const memoryAbortControllers = new Set();
+const memoryRetryWaiters = new Set();
 // Monotonically increases whenever a caller cancels memory work. Retry loops
 // capture it so a cancellation never waits through a provider backoff.
 let memoryCancellationEpoch = 0;
+let memoryPauseEpoch = 0;
 
 // All Smart Memory provider calls share one queue. This prevents catch-up tiers
 // (or background work) from overwhelming hosted APIs with simultaneous requests.
-const requestQueue = [];
-let activeRequests = 0;
+const requestQueue = createMemoryRequestQueue(() => providerSettings().concurrency);
 const retryListeners = new Set();
 const requestProgressListeners = new Set();
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const sleep = (ms, interruptible) => new Promise((resolve) => {
+  const done = () => {
+    clearTimeout(timer);
+    memoryRetryWaiters.delete(done);
+    resolve();
+  };
+  const timer = setTimeout(done, ms);
+  if (interruptible) memoryRetryWaiters.add(done);
+});
 
 function providerSettings() {
   const settings = extension_settings[MODULE_NAME] ?? {};
@@ -102,25 +112,16 @@ function providerSettings() {
   };
 }
 
-function drainRequestQueue() {
-  const { concurrency } = providerSettings();
-  while (activeRequests < concurrency && requestQueue.length) {
-    const item = requestQueue.shift();
-    activeRequests++;
-    item.run()
-      .then(item.resolve, item.reject)
-      .finally(() => {
-        activeRequests--;
-        drainRequestQueue();
-      });
-  }
+function queueMemoryRequest(run) {
+  return requestQueue.enqueue(run);
 }
 
-function queueMemoryRequest(run) {
-  return new Promise((resolve, reject) => {
-    requestQueue.push({ run, resolve, reject });
-    drainRequestQueue();
-  });
+function currentMemoryRequestCallback(callback) {
+  if (!callback) return null;
+  const epoch = memoryPauseEpoch;
+  return (...args) => {
+    if (epoch === memoryPauseEpoch) callback(...args);
+  };
 }
 
 /** Return the bounded chain produced by connection-manager wrapper errors. */
@@ -187,7 +188,7 @@ function retryAfterMs(value) {
   return Number.isNaN(timestamp) ? 0 : Math.max(0, timestamp - Date.now());
 }
 
-export async function retryTransientMemoryOperation(run) {
+export async function retryTransientMemoryOperation(run, { interruptible = false } = {}) {
   const { delayMs, maxRetries } = providerSettings();
   const cancellationEpoch = memoryCancellationEpoch;
   for (let attempt = 0; ; attempt++) {
@@ -195,7 +196,7 @@ export async function retryTransientMemoryOperation(run) {
       if (cancellationEpoch !== memoryCancellationEpoch) return '';
       const result = await run();
       if (cancellationEpoch !== memoryCancellationEpoch) return '';
-      if (delayMs) await sleep(delayMs);
+      if (delayMs) await sleep(delayMs, interruptible);
       if (cancellationEpoch !== memoryCancellationEpoch) return '';
       return result;
     } catch (err) {
@@ -203,7 +204,7 @@ export async function retryTransientMemoryOperation(run) {
       if (!isTransientProviderError(err) || attempt >= maxRetries) throw err;
       const backoff = Math.max(retryAfterMs(err.retryAfter), 10000 * 2 ** attempt);
       retryListeners.forEach((listener) => listener({ attempt: attempt + 1, delayMs: backoff, error: err }));
-      await sleep(backoff);
+      await sleep(backoff, interruptible);
     }
   }
 }
@@ -251,14 +252,19 @@ function stripThinkingBlocks(text) {
  */
 export function abortCurrentMemoryGeneration() {
   memoryCancellationEpoch++;
-  if (memoryAbortController) {
-    memoryAbortController.abort();
-    memoryAbortController = null;
-  }
+  for (const controller of memoryAbortControllers) controller.abort();
+  for (const finishWait of memoryRetryWaiters) finishWait();
   // Requests not yet started have no fetch to abort. Resolve them as an empty
   // provider result so existing empty-response safeguards preserve the last
   // committed state instead of leaving queue promises stranded.
-  while (requestQueue.length) requestQueue.shift().resolve('');
+  requestQueue.clear();
+}
+
+export function pauseCurrentMemoryGeneration() {
+  memoryPauseEpoch++;
+  requestQueue.pause();
+  abortCurrentMemoryGeneration();
+  return () => requestQueue.resume();
 }
 
 /**
@@ -279,6 +285,7 @@ function emitMemoryRequestProgress(event) {
 }
 
 function createMemoryRequestProgress(source, requestedOutputTokens, task = null) {
+  const emit = currentMemoryRequestCallback(emitMemoryRequestProgress);
   const requestId = `memory-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const base = {
     request_id: requestId,
@@ -287,15 +294,15 @@ function createMemoryRequestProgress(source, requestedOutputTokens, task = null)
     requested_output_tokens: Number(requestedOutputTokens) > 0 ? Number(requestedOutputTokens) : null,
     started_at: Date.now(),
   };
-  emitMemoryRequestProgress({ ...base, event: 'started', streaming: false, generated_output_tokens: 0 });
+  emit({ ...base, event: 'started', streaming: false, generated_output_tokens: 0 });
   return {
-    update: (generatedOutputTokens, { streaming = true } = {}) => emitMemoryRequestProgress({
+    update: (generatedOutputTokens, { streaming = true } = {}) => emit({
       ...base, event: 'progress', streaming, generated_output_tokens: Math.max(0, Number(generatedOutputTokens) || 0),
     }),
-    complete: (output) => emitMemoryRequestProgress({
+    complete: (output) => emit({
       ...base, event: 'completed', streaming: false, generated_output_tokens: estimateTokens(output ?? ''), completed_at: Date.now(),
     }),
-    fail: () => emitMemoryRequestProgress({ ...base, event: 'failed', streaming: false, completed_at: Date.now() }),
+    fail: () => emit({ ...base, event: 'failed', streaming: false, completed_at: Date.now() }),
   };
 }
 
@@ -776,7 +783,7 @@ async function generateOllama(prompt, priorMessages = [], numPredict = getGenera
   const messages = [...priorMessages, { role: 'user', content: prompt }];
 
   const thisController = new AbortController();
-  memoryAbortController = thisController;
+  memoryAbortControllers.add(thisController);
   const progress = createMemoryRequestProgress(memory_sources.ollama, numPredict, task);
   const stream = requestProgressListeners.size > 0;
   try {
@@ -804,7 +811,7 @@ async function generateOllama(prompt, priorMessages = [], numPredict = getGenera
     progress.fail();
     throw err;
   } finally {
-    if (memoryAbortController === thisController) memoryAbortController = null;
+    memoryAbortControllers.delete(thisController);
   }
 }
 
@@ -867,7 +874,7 @@ async function generateOpenAICompat(
 
   {
     const thisController = new AbortController();
-    memoryAbortController = thisController;
+    memoryAbortControllers.add(thisController);
     const progress = createMemoryRequestProgress(memory_sources.openai_compatible, responseLength, task);
     // A hostname is normally routed through SillyTavern's proxy for CORS
     // safety. Users may explicitly trust a LAN/DNS endpoint instead, allowing
@@ -1064,7 +1071,7 @@ async function generateOpenAICompat(
       progress.fail();
       throw err;
     } finally {
-      if (memoryAbortController === thisController) memoryAbortController = null;
+      memoryAbortControllers.delete(thisController);
     }
   }
 }
@@ -1083,8 +1090,9 @@ async function generateOpenAICompat(
  */
 export async function generateMemoryExtract(prompt, {
   responseLength = 600, task = null, systemPrompt = null,
-  providerConstraints = null, onRequestDiagnostic = null,
+  providerConstraints = null, onRequestDiagnostic: reportDiagnostic = null,
 } = {}) {
+  const onRequestDiagnostic = currentMemoryRequestCallback(reportDiagnostic);
   try {
     return await queueMemoryRequest(() =>
       retryTransientMemoryOperation(async () => {
@@ -1144,9 +1152,10 @@ export async function generateMemoryExtract(prompt, {
       : null;
       return charLimit !== null && stripped.length > charLimit
         ? stripped.slice(0, charLimit) : stripped;
-      }),
+      }, { interruptible: true }),
     );
   } catch (error) {
+    if (error?.code === MEMORY_REQUEST_PAUSED) throw error;
     const identity = memoryProviderIdentity();
     const budgetBefore = getMemoryRequestBudget(responseLength);
     const classification = classifyContextOverflow(error, {
@@ -1207,8 +1216,9 @@ function trimToBudget(messages, budget) {
  */
 export async function generateMemorySummarize(
   quietPrompt,
-  { responseLength = 1500, skipWIAN = true, includeLastMessage = false, chatMessages = null, task = null, onRequestDiagnostic = null } = {},
+  { responseLength = 1500, skipWIAN = true, includeLastMessage = false, chatMessages = null, task = null, onRequestDiagnostic: reportDiagnostic = null } = {},
 ) {
+  const onRequestDiagnostic = currentMemoryRequestCallback(reportDiagnostic);
   return queueMemoryRequest(() =>
     retryTransientMemoryOperation(async () => {
   const source = getSource();
@@ -1269,27 +1279,31 @@ export async function generateMemorySummarize(
         `[${MODULE_NAME}] WebLLM source selected but WebLLM is not available, falling back to main`,
       );
     } else {
-      const context = getContext();
-      const chat = context.chat ?? [];
-      const lastMsg = chat[chat.length - 1];
-      const stableChat =
-        !includeLastMessage && lastMsg && !lastMsg.is_user && !lastMsg.is_system
-          ? chat.slice(0, -1)
-          : chat;
-      const allMessages = stableChat
-        .filter((msg) => !msg.is_system)
-        .map((msg) => ({
-          role: msg.is_user ? 'user' : 'assistant',
-          content: msg.mes ?? '',
+      let trimmed = chatMessages === null ? null : [...chatMessages];
+      if (trimmed === null) {
+        const chat = getContext().chat ?? [];
+        const lastMsg = chat.at(-1);
+        const stableChat = !includeLastMessage && lastMsg && !lastMsg.is_user && !lastMsg.is_system
+          ? chat.slice(0, -1) : chat;
+        const allMessages = stableChat.filter((msg) => !msg.is_system).map((msg) => ({
+          role: msg.is_user ? 'user' : 'assistant', content: msg.mes ?? '',
         }));
-      const trimmed = trimToBudget(allMessages, getMemoryInputBudget(responseLength));
+        trimmed = trimToBudget(allMessages, getMemoryInputBudget(responseLength));
+      }
       trimmed.push({ role: 'user', content: quietPrompt });
       const params = responseLength > 0 ? { max_tokens: responseLength } : {};
       return await generateWebLlmChatPrompt(trimmed, params);
     }
   }
 
-  // Default: main API
+  // An explicit excerpt is a self-contained request. The quiet generator
+  // would otherwise append the entire active chat to a bounded summary pass.
+  if (chatMessages !== null) {
+    const prompt = [...chatMessages, { role: 'user', content: quietPrompt }];
+    const raw = await generateRaw({ prompt, instructOverride: true, quietToLoud: false, responseLength, trimNames: false });
+    return stripThinkingBlocks(raw);
+  }
+  // Default: main API with the existing chat context.
   return await generateQuietPrompt({
     quietPrompt,
     quietToLoud: false,
@@ -1297,6 +1311,6 @@ export async function generateMemorySummarize(
     responseLength,
     removeReasoning: true,
   });
-    }),
+    }, { interruptible: true }),
   );
 }

@@ -51,8 +51,8 @@
             class="menu_button menu_button_icon"
             style="display: none"
           >
-            <i class="fa-solid fa-xmark"></i>
-            <span>Cancel</span>
+            <i class="fa-solid fa-pause"></i>
+            <span>Pause now</span>
           </button>
           <button
             id="sme_resume_catch_up"
@@ -65,6 +65,13 @@
             <span>Resume Incomplete Run</span>
           </button>
         </div>
+        <button id="sme_stop_catch_up_at_checkpoint" class="menu_button menu_button_icon" type="button"
+          title="Finish and save the current unit of work before stopping. Some finalization phases need more than one provider request."
+          style="display: none">
+          <i class="fa-solid fa-stop"></i>
+          <span>Stop after checkpoint</span>
+        </button>
+        <small id="sme_catch_up_stop_status" class="sm-muted" role="status" style="display: none"></small>
         <small id="sme_catch_up_recovery_status" class="sm-muted" aria-live="polite" style="display: none"></small>
         <div id="sme_run_outcome_summary" class="sme-run-outcome" role="status" aria-live="polite" style="display: none"></div>
         <div class="sm-btn-row">

@@ -36,6 +36,9 @@
  */
 
 import {
+  MEMORY_REQUEST_PAUSED,
+} from './memorize-stop-control.js';
+import {
   setExtensionPrompt,
   extension_prompt_types,
   extension_prompt_roles,
@@ -1062,6 +1065,7 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
         });
       }
     } catch (err) {
+      if (err?.code === MEMORY_REQUEST_PAUSED) throw err;
       if (providerResponseReceived) throw err;
       if (!automaticFragmentRecovery && !recoveryOnlyMode) {
         await pipeline.recordActionReceipt('action_failed', {
@@ -1345,7 +1349,8 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
       } catch (recoveryError) {
         // The malformed attempt was settled before the child graph was published.
         // Leave that graph intact for the controller to select its next leaf.
-        if (recoveryError?.code === 'SME_CANONICAL_GRAPH_ADVANCED') throw recoveryError;
+        if (recoveryError?.code === 'SME_CANONICAL_GRAPH_ADVANCED'
+          || recoveryError?.code === MEMORY_REQUEST_PAUSED) throw recoveryError;
         const terminalAttempt = [...(providerMetadata?.live_memory_health
           ?.provider_attempt_audit?.recent_attempts ?? [])].reverse().find((attempt) =>
           attempt.child_obligation_id === leafObligationId
@@ -2501,6 +2506,7 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
     return added;
   } catch (err) {
     candidateAccounting?.interrupt();
+    if (err?.code === MEMORY_REQUEST_PAUSED) throw err;
     if (err?.sme_operational_pause === true) {
       if (!err?.sme_live_health_finished) healthFinish({
         terminal_health: 'operationally_paused',

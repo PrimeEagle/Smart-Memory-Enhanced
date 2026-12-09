@@ -62,10 +62,15 @@ import {
   onMemoryRequestRetry,
   onMemoryRequestProgress,
   retryTransientMemoryOperation,
-  abortCurrentMemoryGeneration,
+  pauseCurrentMemoryGeneration,
   getRuntimeContextLimitDiagnostics,
 } from './generate.js';
 import { summarizeExtractionCoverage } from './extraction-window-utils.js';
+import {
+  createMemorizeStopControl, isOperatorMemorizeStop, selectMemorizeSourceChunk,
+  MEMORY_REQUEST_PAUSED, MEMORIZE_PAUSE_NOW, MEMORIZE_STOP_AT_CHECKPOINT,
+  MEMORIZE_SOURCE_MAX_MESSAGES, MEMORIZE_SUMMARY_MAX_MESSAGES, MEMORIZE_SUMMARY_MAX_SOURCE_TOKENS,
+} from './memorize-stop-control.js';
 import {
   exportLiveMemoryHealth,
   beginLiveExtractionEvent,
@@ -296,8 +301,8 @@ import {
 } from './shortterm-recovery-utils.js';
 
 const SME_BUILD_IDENTITY = Object.freeze({
-  extension_version: '0.9.115',
-  build_fingerprint: 'sme-v0.9.115-structured-citation-contract-r1',
+  extension_version: '0.9.116',
+  build_fingerprint: 'sme-v0.9.116-checkpoint-stop-bounded-requests-r1',
   recovery_schema_version: SHORTTERM_RECOVERY_SCHEMA_VERSION,
   loaded_module_schema_versions: Object.freeze({
     shortterm_recovery: SHORTTERM_RECOVERY_SCHEMA_VERSION,
@@ -1973,6 +1978,15 @@ export function bindSettingsUI(ctrl) {
   // terminal state of Memorize Chat and must not show a saved pre-resume
   // checkpoint while that same logical run is active again.
   let catchUpUiRunning = false;
+  const memorizeStop = createMemorizeStopControl();
+  let releasePausedProviderQueue = null;
+  const stopAtMemorizeBoundary = () => {
+    if (ctrl.catchUpCancelled) return true;
+    if (memorizeStop.intent !== MEMORIZE_STOP_AT_CHECKPOINT) return false;
+    ctrl.catchUpCancelled = true;
+    ctrl.catchUpStopReason = MEMORIZE_STOP_AT_CHECKPOINT;
+    return true;
+  };
   const pageInstanceId = globalThis.crypto?.randomUUID?.() ?? `page-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   const pageRunScope = (context = getContext()) => context?.chatId
     ? `${context?.groupId ?? 'single'}:${context.chatId}` : context?.groupId ?? context?.characterId ?? null;
@@ -4949,7 +4963,7 @@ export function bindSettingsUI(ctrl) {
 
   // Maximum messages per catch-up chunk. Acts as a hard cap even when messages
   // are very short, so the model always has some turn-by-turn structure to work with.
-  const CATCH_UP_CHUNK_SIZE = 20;
+  const CATCH_UP_CHUNK_SIZE = MEMORIZE_SOURCE_MAX_MESSAGES;
 
   // Token budget for chat content per catch-up chunk is computed dynamically
   // from the configured context size at the time catch-up runs - see below.
@@ -5041,6 +5055,7 @@ export function bindSettingsUI(ctrl) {
     ctrl.extractionRunning = true;
     ctrl.compactionRunning = true;
     catchUpUiRunning = true;
+    memorizeStop.reset();
     ctrl.catchUpCancelled = false;
     ctrl.catchUpStopReason = null;
     $('#sme_resume_catch_up').prop('disabled', true);
@@ -5222,6 +5237,7 @@ export function bindSettingsUI(ctrl) {
     // checkpoint live so the next page instance can resume that exact phase.
     let resumableFinalizationFailure = false;
     const recordCatchUpError = (label, err, tier = null, isSave = false) => {
+      if (err?.code === MEMORY_REQUEST_PAUSED) return;
       catchUpErrorCount++;
       setCatchUpErrorCount(catchUpErrorCount);
       currentChunkFailed = true;
@@ -5377,12 +5393,15 @@ export function bindSettingsUI(ctrl) {
     }
     $('#sme_catch_up').hide();
     $('#sme_cancel_catch_up').show().prop('disabled', false);
+    $('#sme_stop_catch_up_at_checkpoint').show().prop('disabled', false);
 
     registerMemorizeCleanup(controllerRuntime, 'active_transaction', () => {
       settleActiveRunTransaction(controllerRuntime.primary_failure?.code ?? 'controller_handler_exit');
     });
     registerMemorizeCleanup(controllerRuntime, 'ui_controls', () => {
       $('#sme_cancel_catch_up').hide().prop('disabled', false);
+      $('#sme_stop_catch_up_at_checkpoint').hide().prop('disabled', false);
+      $('#sme_catch_up_stop_status').hide().empty();
       $('#sme_catch_up').show().prop('disabled', false);
       $('#sme_run_idempotence_check').prop('disabled', false);
       $('#sme_catch_up_eta').hide().empty();
@@ -5466,7 +5485,7 @@ export function bindSettingsUI(ctrl) {
       controllerRuntime.source_message_count = total;
       let resumeOffset = resumableCheckpoint ? resumeSourceValidation.resume_offset : 0;
       let sourceTraversalOffset = resumeOffset;
-      const checkpoint = resumableCheckpoint ?? {
+      let checkpoint = resumableCheckpoint ?? {
         schema_version: 3,
         run_id: catchUpRunId,
         started_at: Date.now(),
@@ -5603,7 +5622,7 @@ export function bindSettingsUI(ctrl) {
       const resumeWasManual = resumableCheckpoint?.status === 'awaiting_manual_resume';
       const priorTerminalReason = resumableCheckpoint?.run_manifest?.terminal_reason_code ?? null;
       const resumeAttemptType = !resumableCheckpoint ? 'initial'
-        : priorTerminalReason === 'manual_cancel' ? 'resumed_after_manual_cancel'
+        : priorTerminalReason === 'manual_cancel' || isOperatorMemorizeStop(priorTerminalReason) ? 'resumed_after_manual_cancel'
           : priorTerminalReason === 'finalization_phase_failed' ? 'resumed_after_phase_failure'
             : priorTerminalReason === 'unclassified_page_interruption' ? 'resumed_after_page_interruption'
               : resumableCheckpoint.status === 'in_progress' ? 'resumed_after_application_restart'
@@ -5946,28 +5965,23 @@ export function bindSettingsUI(ctrl) {
         setStatusMessage(`Resuming Memorize Chat from ${i}/${total} safely committed source messages...`);
       }
       while (i < total) {
-        if (ctrl.catchUpCancelled) break;
+        if (stopAtMemorizeBoundary()) break;
         currentChunkFailed = false;
 
         // Yield to the browser event loop at the start of each chunk so the
         // UI remains responsive and the cancel button stays clickable even
         // when individual model calls complete quickly (e.g. cached responses).
         await new Promise((resolve) => setTimeout(resolve, 0));
+        if (stopAtMemorizeBoundary()) break;
 
         // Build the chunk by accumulating messages until the token budget or
         // the message cap is reached. Always include at least one message so
         // a single very long message does not stall the loop forever.
         const replayRange = null;
-        const chunk = [];
-        let chunkTokens = 0;
-        const chunkLimit = replayRange ? Math.min(total, replayRange.end_offset + 1) : total;
-        for (let j = i; j < chunkLimit && chunk.length < CATCH_UP_CHUNK_SIZE; j++) {
-          const msg = allMessages[j];
-          const msgTokens = estimateTokens(`${msg.name}: ${msg.mes}`);
-          if (chunk.length > 0 && chunkTokens + msgTokens > catchUpTokenBudget) break;
-          chunk.push(msg);
-          chunkTokens += msgTokens;
-        }
+        const { chunk, tokens: chunkTokens } = selectMemorizeSourceChunk(
+          allMessages, i, Object.values(checkpoint.run_manifest.obligation_ledger?.obligations ?? {}),
+          (msg) => estimateTokens(`${msg.name}: ${msg.mes}`), catchUpTokenBudget,
+        );
         const processed = Math.min(i + chunk.length, total);
         const pct = Math.round((processed / total) * 100);
         const chunkTransaction = beginRunTransaction('source_extraction');
@@ -6367,6 +6381,15 @@ export function bindSettingsUI(ctrl) {
           ...(sessionEnabledForRun ? ['session'] : []),
         ];
         const tierWork = selectMemorizeSourceTierWork(authoritativeLedger, canonicalSourceRange, enabledSourceTiers);
+        const stopBeforeNextSourceAction = () => {
+          if (ctrl.catchUpCancelled) return true;
+          if (memorizeStop.intent !== MEMORIZE_STOP_AT_CHECKPOINT) return false;
+          const remaining = selectMemorizeSourceTierWork(checkpoint.run_manifest.obligation_ledger,
+            canonicalSourceRange, enabledSourceTiers);
+          // Once the source tiers are complete, finish the chunk's other
+          // effects and checkpoint together. Resume may skip this range.
+          return (remaining.longterm.dispatch || remaining.session.dispatch) && stopAtMemorizeBoundary();
+        };
         const { obligation: priorLongtermObligation, dispatch: replayLongterm } = tierWork.longterm;
         const priorLongtermCapsule = priorLongtermObligation?.obligation_id
           ? authoritativeLedger.execution_kernel?.recovery_capsules?.[
@@ -6387,7 +6410,7 @@ export function bindSettingsUI(ctrl) {
           const longtermSchedule = await longtermScheduler.runOutcomes({
             maximum_attempts: Math.max(1, Number(settings.provider_max_retries ?? 5) + 1),
             initial_action: initialLongtermAction,
-            cancelled: () => ctrl.catchUpCancelled === true,
+            cancelled: () => ctrl.catchUpCancelled || memorizeStop.intent === MEMORIZE_STOP_AT_CHECKPOINT,
             execute: async ({ action, attempt_index: attemptIndex }) => {
               const ownerSubset = activeOwnerCoverage?.owners_requiring_recovery?.length
                 ? [...activeOwnerCoverage.owners_requiring_recovery]
@@ -6401,6 +6424,7 @@ export function bindSettingsUI(ctrl) {
               const outcome = await extractAndStoreMultiOwnerMemories(
                 ownerSubset, chunk, setStatusMessage, {
                   requiredOwners: catchUpCharacterNames,
+                  shouldStopBeforeNextAction: () => ctrl.catchUpCancelled,
                   priorOwnerCoverage: activeOwnerCoverage,
                   extractionCoverage: runResult.extractionCoverage,
                   liveHealth: longtermLiveHealth,
@@ -6461,6 +6485,7 @@ export function bindSettingsUI(ctrl) {
             },
           }).catch((err) => {
             if (chunkTransaction.checkpoint_failure) throw chunkTransaction.checkpoint_failure;
+            if (err?.code === MEMORY_REQUEST_PAUSED) return { decision: 'cancelled' };
             recordCatchUpError('Long-Term multi-owner extraction error', err, 'long-term');
             return { decision: 'terminal_failure', reason_code: err?.code ?? 'internal_exception',
               outcome: null, attempts_used: 0,
@@ -6496,12 +6521,15 @@ export function bindSettingsUI(ctrl) {
             error.sme_recovery_blocked = longtermSchedule.decision === 'stop_blocked';
             recordCatchUpError('Long-Term multi-owner recovery failure', error, 'long-term');
           } else if (longtermSchedule.decision === 'cancelled') {
-            ctrl.catchUpCancelled = true;
-            ctrl.catchUpStopReason = 'cancelled';
+            if (!ctrl.catchUpCancelled && memorizeStop.intent !== MEMORIZE_STOP_AT_CHECKPOINT) {
+              ctrl.catchUpCancelled = true;
+              ctrl.catchUpStopReason = 'cancelled';
+            }
           }
         }
-        if (ctrl.catchUpCancelled) {
+        if (stopBeforeNextSourceAction()) {
           settleActiveRunTransaction(ctrl.catchUpStopReason ?? 'chunk_cancelled');
+          checkpoint = controllerRuntime.checkpoint ?? checkpoint;
           break;
         }
         if (replaySession) {
@@ -6521,7 +6549,7 @@ export function bindSettingsUI(ctrl) {
             read_ledger: () => checkpoint.run_manifest.obligation_ledger,
             source_range: canonicalSourceRange,
             read_root_obligation_id: () => sessionRootObligationId,
-            cancelled: () => ctrl.catchUpCancelled === true,
+            cancelled: () => ctrl.catchUpCancelled || memorizeStop.intent === MEMORIZE_STOP_AT_CHECKPOINT,
             aggregate: async (selected) => runLeasedPersistence('aggregate_session_children', () => {
               aggregateMemorizeObligationParents(checkpoint.run_manifest.obligation_ledger, Date.now());
               checkpoint.updated_at = Date.now();
@@ -6598,14 +6626,17 @@ export function bindSettingsUI(ctrl) {
             if (err?.sme_failure_stage === 'session_write_plan_validation') {
               captureMemorizePrimaryFailure(controllerRuntime, err);
             }
+            if (err?.code === MEMORY_REQUEST_PAUSED) return { status: 'cancelled' };
             recordCatchUpError('session canonical action engine error', err, 'session');
             return { status: 'blocked', reason_code: err?.code ?? 'session_action_engine_failure',
               root_error_recorded: true };
           });
           if (chunkTransaction.checkpoint_failure) throw chunkTransaction.checkpoint_failure;
           if (sessionRun.status === 'cancelled') {
-            ctrl.catchUpCancelled = true;
-            ctrl.catchUpStopReason = 'cancelled';
+            if (!ctrl.catchUpCancelled && memorizeStop.intent !== MEMORIZE_STOP_AT_CHECKPOINT) {
+              ctrl.catchUpCancelled = true;
+              ctrl.catchUpStopReason = 'cancelled';
+            }
           } else if (sessionRun.status === 'paused') {
             recordCatchUpOperationalPause('Session canonical action engine paused', {
               sme_reason_code: sessionRun.reason_code,
@@ -6623,8 +6654,9 @@ export function bindSettingsUI(ctrl) {
             blocked.sme_recovery_blocked = sessionRun.status === 'blocked';
             recordCatchUpError('Session recovery incomplete', blocked, 'session');
           }
-          if (ctrl.catchUpCancelled) {
+          if (stopBeforeNextSourceAction()) {
             settleActiveRunTransaction(ctrl.catchUpStopReason ?? 'chunk_cancelled');
+            checkpoint = controllerRuntime.checkpoint ?? checkpoint;
             break;
           }
           setStatusMessage(`Catching up... (${i}/${total} messages - consolidating session)`);
@@ -6632,7 +6664,7 @@ export function bindSettingsUI(ctrl) {
             recordCatchUpError('session consolidation error (chunk)', err, 'session');
           });
         }
-        if (isStateLedgerEnabled() && !isFreshStart()) {
+        if (!ctrl.catchUpCancelled && isStateLedgerEnabled() && !isFreshStart()) {
           setStatusMessage(`Catching up... (${i}/${total} messages - updating state ledger)`);
           await runStateCardExtraction(characterName, chunk).catch((err) => {
             recordCatchUpError('State Ledger extraction error (chunk)', err, 'state-ledger');
@@ -6640,6 +6672,7 @@ export function bindSettingsUI(ctrl) {
         }
         if (ctrl.catchUpCancelled) {
           settleActiveRunTransaction(ctrl.catchUpStopReason ?? 'chunk_cancelled');
+          checkpoint = controllerRuntime.checkpoint ?? checkpoint;
           break;
         }
 
@@ -6749,6 +6782,7 @@ export function bindSettingsUI(ctrl) {
           ctrl.catchUpCancelled = true;
           ctrl.catchUpStopReason = 'persistence_failure';
         }
+        if (stopAtMemorizeBoundary()) break;
 
         // Update progress and token display after each chunk so the user can
         // see memories accumulating in real time rather than only at the end.
@@ -6903,6 +6937,7 @@ export function bindSettingsUI(ctrl) {
 
       const obligationProjectionBeforeFinalization = projectMemorizeObligationLedger(
         checkpoint.run_manifest.obligation_ledger);
+      stopAtMemorizeBoundary();
       if (!ctrl.catchUpCancelled
         && obligationProjectionBeforeFinalization.pending_obligation_count > 0) {
         const obligationProjection = obligationProjectionBeforeFinalization;
@@ -6984,6 +7019,7 @@ export function bindSettingsUI(ctrl) {
         await retryTransientMemoryOperation(() => commitRunTransaction(finalTransaction));
         finalTransaction = beginRunTransaction(key);
         updateActivePageMarker(checkpoint, key, 'idle');
+        stopAtMemorizeBoundary();
       };
       const startFinalizationPhase = async (key) => {
         checkpoint.finalization.active_phase = key;
@@ -8314,6 +8350,9 @@ export function bindSettingsUI(ctrl) {
               summary = await runCompaction({ includeLastMessage: true, checkpointEachPass: true,
                 onPassCommitted: commitShortTermPass, onRequestState: onCompactionRequestState,
                 shouldCancel: () => ctrl.catchUpCancelled, recoveryInputFraction,
+                shouldStopAfterPass: stopAtMemorizeBoundary,
+                maxSourceMessages: MEMORIZE_SUMMARY_MAX_MESSAGES,
+                maxSourceTokens: MEMORIZE_SUMMARY_MAX_SOURCE_TOKENS,
                 recoveryPlan: activePlan, stopAfterRecoveryPlanCommit: Boolean(activePlan) });
               const committedBoundary = Number(catchUpContext.chatMetadata?.[META_KEY]?.summaryEnd);
               if (!activePlan || !summary || ctrl.catchUpCancelled
@@ -8380,6 +8419,10 @@ export function bindSettingsUI(ctrl) {
               );
               compactionRequestAudit.physical_provider_attempts
                 = shortTermAttemptAccounting.current_attempt_physical_transmissions;
+              if (err?.code === MEMORY_REQUEST_PAUSED) {
+                compactionRequestAudit.terminal_outcome = 'interrupted_by_manual_stop';
+                return;
+              }
               resumableFinalizationFailure = true;
               const failureStage = err?.sme_shortterm_failure_stage
                 ?? err?.sme_compaction_recovery?.adaptation
@@ -8618,6 +8661,7 @@ export function bindSettingsUI(ctrl) {
 
       // Generate character & world profiles once at the end of a completed run.
       // Skipped on cancel - partial data may produce low-quality profiles.
+      stopAtMemorizeBoundary();
       if (!ctrl.catchUpCancelled && settings.profiles_enabled && !hasCompletedFinalizationPhase('profile_generation')) {
         await startFinalizationPhase('profile_generation');
         for (const name of catchUpProfileCharacterNames) {
@@ -8799,6 +8843,7 @@ export function bindSettingsUI(ctrl) {
         }),
       };
       let reconciliation;
+      stopAtMemorizeBoundary();
       runResult.finalReconciliation.attempted = (ctrl.catchUpCancelled || resumableFinalizationFailure) ? 0 : 1;
       if (ctrl.catchUpCancelled) {
         reconciliation = {
@@ -9693,7 +9738,8 @@ export function bindSettingsUI(ctrl) {
             || ctrl.catchUpStopReason === 'recovery_change_required';
           terminalCheckpoint.status = recoveryChangeRequired
             ? 'blocked_recovery_change_required' : 'awaiting_manual_resume';
-          const terminalReasonCode = resumableFinalizationFailure
+          const terminalReasonCode = isOperatorMemorizeStop(ctrl.catchUpStopReason) ? ctrl.catchUpStopReason
+            : resumableFinalizationFailure
             ? 'finalization_phase_failed'
             : terminalCheckpoint.run_manifest?.terminal_reason_code === 'tier_coverage_incomplete'
               ? 'tier_coverage_incomplete'
@@ -9701,7 +9747,7 @@ export function bindSettingsUI(ctrl) {
           recordControllerExit({
             logical_run_id: terminalCheckpoint.run_manifest.logical_run_id,
             reason_code: terminalReasonCode,
-            classification: terminalReasonCode === 'manual_cancel'
+            classification: terminalReasonCode === 'manual_cancel' || isOperatorMemorizeStop(terminalReasonCode)
               ? 'manually_cancelled' : terminalReasonCode,
             resumable: !recoveryChangeRequired,
             next_eligible_action: summarizeCatchUpCheckpoint(terminalCheckpoint)
@@ -9952,7 +9998,11 @@ export function bindSettingsUI(ctrl) {
             ? 'Memorize Chat paused safely at a recovery-request budget boundary. Resume continues from the exact unattempted child with a fresh bounded budget.'
           : ctrl.catchUpStopReason === 'persistence_failure' || ctrl.catchUpStopReason === 'checkpoint_persistence_failure'
             ? 'Memorize Chat paused safely after a persistence failure. Resume continues from the last durable boundary.'
-            : 'Catch-up cancelled. Partial results have been saved.';
+            : ctrl.catchUpStopReason === MEMORIZE_PAUSE_NOW
+              ? 'Memorize Chat paused. Resume continues from the last safe checkpoint.'
+              : ctrl.catchUpStopReason === MEMORIZE_STOP_AT_CHECKPOINT
+                ? 'Memorize Chat stopped at a safe checkpoint. Resume continues from there.'
+                : 'Catch-up cancelled. Partial results have been saved.';
         setStatusMessage(pausedMessage);
         toastr.warning(pausedMessage, 'Smart Memory Enhanced', {
           timeOut: 5000,
@@ -9997,6 +10047,10 @@ export function bindSettingsUI(ctrl) {
       refreshRunOutcomeUI();
       $('#sme_export_diagnostics').prop('disabled', false);
     } catch (err) {
+      if (err?.code === MEMORY_REQUEST_PAUSED && ctrl.catchUpStopReason === MEMORIZE_PAUSE_NOW) {
+        setStatusMessage('Memorize Chat paused. Resume continues from the last safe checkpoint.');
+        return;
+      }
       captureMemorizePrimaryFailure(controllerRuntime, err);
       controllerPrimaryError = err;
       controllerFailureClassification = err?.code === 'SME_CATCHUP_TRANSACTION_ROLLBACK_FAILED'
@@ -10092,8 +10146,8 @@ export function bindSettingsUI(ctrl) {
         captureMemorizePrimaryFailure(controllerRuntime, unresolvedLocalLifecycleError);
       }
       const priorExit = controllerRuntime.controller_exit;
-      const manual = ctrl.catchUpStopReason === 'manual_cancel';
-      const provisionalReason = controllerPrimaryError?.code
+      const manual = ctrl.catchUpStopReason === 'manual_cancel' || isOperatorMemorizeStop(ctrl.catchUpStopReason);
+      const provisionalReason = manual ? ctrl.catchUpStopReason : controllerPrimaryError?.code
         ?? unresolvedLocalLifecycleError?.sme_reason_code
         ?? unresolvedLocalLifecycleError?.code ?? ctrl.catchUpStopReason
         ?? priorExit?.reason_code ?? 'handler_exited';
@@ -10110,16 +10164,19 @@ export function bindSettingsUI(ctrl) {
         provider_completion_journal: terminalMetadata?.provider_completion_journal,
         repair_state: () => {
           if (!terminalCheckpoint?.run_manifest?.obligation_ledger) return null;
+          if (ctrl.catchUpStopReason === MEMORIZE_PAUSE_NOW) {
+            interruptRunningExtractionEvents(terminalMetadata, 'cancelled_by_manual_stop');
+          }
           const projection = projectMemorizeObligationLedger(
             terminalCheckpoint.run_manifest.obligation_ledger);
           const pending = projection.next_eligible_obligation
             ?? projection.pending_obligations?.[0] ?? null;
           const settlement = settleOrphanedProviderAttempts(terminalMetadata, {
             logical_run_id: terminalCheckpoint.run_manifest.logical_run_id,
-            obligation_id: pending?.obligation_id ?? null,
-            provider_attempt_lineage: pending?.provider_attempt_lineage ?? [],
+            obligation_id: manual ? null : pending?.obligation_id ?? null,
+            provider_attempt_lineage: manual ? [] : pending?.provider_attempt_lineage ?? [],
             controller_instance_id: controllerRuntime.invocation_id,
-            transaction_id: terminalCheckpoint.transaction_lifecycle?.transaction_id ?? null,
+            transaction_id: manual ? null : terminalCheckpoint.transaction_lifecycle?.transaction_id ?? null,
             transaction_revision: terminalCheckpoint.transaction_lifecycle?.revision ?? null,
             reason_code: manual ? 'cancelled_by_manual_stop'
               : 'controller_closed_before_provider_completion',
@@ -10140,6 +10197,9 @@ export function bindSettingsUI(ctrl) {
           }),
         record_exit: recordControllerExit,
         persist_diagnostics: terminalCheckpoint ? async ({ exit, authority }) => {
+          if (isOperatorMemorizeStop(ctrl.catchUpStopReason) && terminalCheckpoint.run_manifest) {
+            terminalCheckpoint.run_manifest.terminal_reason_code = ctrl.catchUpStopReason;
+          }
           if (terminalMetadata?.catch_up_diagnostics) {
             terminalMetadata.catch_up_diagnostics.controller_heartbeat = terminalCheckpoint.controller_heartbeat;
             terminalMetadata.catch_up_diagnostics.controller_exit = exit;
@@ -10160,6 +10220,9 @@ export function bindSettingsUI(ctrl) {
       ctrl.extractionRunning = false;
       ctrl.compactionRunning = false;
       catchUpUiRunning = false;
+      releasePausedProviderQueue?.();
+      releasePausedProviderQueue = null;
+      memorizeStop.reset();
       ctrl.catchUpCancelled = false;
       ctrl.catchUpStopReason = null;
       await cleanupMemorizeRuntime(controllerRuntime, (warning, cleanupErr) => {
@@ -10193,15 +10256,18 @@ export function bindSettingsUI(ctrl) {
   });
 
   $('#sme_cancel_catch_up').on('click', function () {
+    if (!catchUpUiRunning || !memorizeStop.request(MEMORIZE_PAUSE_NOW)) return;
     ctrl.catchUpCancelled = true;
-    ctrl.catchUpStopReason = 'manual_cancel';
-    interruptRunningExtractionEvents(getContext().chatMetadata?.[META_KEY], 'cancelled_by_manual_stop');
+    ctrl.catchUpStopReason = MEMORIZE_PAUSE_NOW;
     $(this).prop('disabled', true);
-    abortCurrentMemoryGeneration();
-    // Direct-fetch sources are aborted immediately. Connection-manager
-    // profiles do not expose an AbortSignal, so the active request must settle
-    // first; all remaining finalization work is skipped at that safe boundary.
-    setStatusMessage('Cancelling — stopping after the active provider request finishes...');
+    $('#sme_stop_catch_up_at_checkpoint').prop('disabled', true);
+    releasePausedProviderQueue = pauseCurrentMemoryGeneration();
+    $('#sme_catch_up_stop_status').text('Pausing now — preserving saved work. A provider that cannot abort may still be generating.').show();
+  });
+  $('#sme_stop_catch_up_at_checkpoint').on('click', function () {
+    if (!catchUpUiRunning || !memorizeStop.request(MEMORIZE_STOP_AT_CHECKPOINT)) return;
+    $(this).prop('disabled', true);
+    $('#sme_catch_up_stop_status').text('Stopping after the current safe checkpoint…').show();
   });
 
   // ---- Clear Chat Context ---------------------------------------------
@@ -10899,6 +10965,8 @@ export function bindSettingsUI(ctrl) {
       // Cancel presentation only when there is no actual background run.
       if (!ctrl.extractionRunning && !ctrl.compactionRunning) {
         $('#sme_cancel_catch_up').hide().prop('disabled', false);
+        $('#sme_stop_catch_up_at_checkpoint').hide().prop('disabled', false);
+        $('#sme_catch_up_stop_status').hide().empty();
         $('#sme_catch_up').show();
         ctrl.catchUpCancelled = false;
       }

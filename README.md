@@ -326,7 +326,11 @@ Reads the full chat history and builds memories from it - long-term facts, sessi
 
 In group chats, Memorize Chat processes all active group members - not just the one currently selected. Each character gets their own pass through the messages, their own memories, and their own profiles at the end.
 
-A **Cancel** button appears during processing. Cancelling stops cleanly between chunks - anything processed so far is saved.
+During processing, **Pause now** abandons the active provider reply and keeps everything already saved. If the provider cannot abort, it may continue generating in the background; the extension ignores its reply and does not start another request on that page until it finishes.
+
+**Stop after checkpoint** finishes and saves the current unit of work before stopping. Some finalization units require more than one request, so this can take longer. Use **Resume Incomplete Run** after either stop; an intentional stop does not auto-resume on reload.
+
+New extraction windows and Short-Term summary passes use smaller source batches so there is less work between checkpoints. This can increase the number of requests, but does not lower your configured summary output budget.
 
 If memories already exist for one or more characters, a confirmation prompt appears before processing begins. Running Memorize Chat repeatedly on the same chat can introduce near-duplicate entries. Use **Forget This Chat** first if you want a clean re-run.
 
