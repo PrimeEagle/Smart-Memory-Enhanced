@@ -1,4 +1,4 @@
-import { getMemorizeActionContract } from './memorize-obligation-ledger.js';
+import { compareMemorizeSourceOrder, getMemorizeActionContract } from './memorize-obligation-ledger.js';
 import { cloneSerializableDomain } from './serializable-domain.js';
 import { selectExhaustedSessionPartition } from './malformed-repartition-policy.js';
 
@@ -19,8 +19,7 @@ function orderedChildren(ledger, obligation) {
   return (obligation?.expected_child_obligation_ids ?? [])
     .map((id) => ledger?.obligations?.[id])
     .filter(Boolean)
-    .sort((left, right) => Number(left.source_range?.start ?? 0)
-      - Number(right.source_range?.start ?? 0));
+    .sort(compareMemorizeSourceOrder);
 }
 
 function selectWithin(ledger, obligation, root, recoveryDepth = 0) {

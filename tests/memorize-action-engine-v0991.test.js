@@ -174,10 +174,14 @@ test('local repartition is limited to an exhausted structural leaf with no parti
   });
   assert.equal(select(base).action, 'repartition_session_window');
   assert.equal(select(base).provider_call_required, false);
+  const singleSourcePartition = { ...base, source_range: { start: 0, end: 5, message_count: 6 } };
+  assert.equal(select(singleSourcePartition).action, 'repartition_session_window');
+  assert.equal(select(singleSourcePartition).provider_call_required, false);
   for (const patch of [
     { budget_state: { transmitted_attempt_ids: ['1', '2'] } },
     { exact_reason_code: 'provider_http_503' },
-    { source_range: { start: 0, end: 8, message_count: 9 } },
+    { source_range: { start: 0, end: 0, message_count: 1 } },
+    { source_range: { start: 0, end: 8, message_count: 6 } },
     { lifecycle: { durably_persisted_record_ids: ['record'] } },
     { lifecycle: { unresolved_fragment_ids: ['fragment'] } },
     { next_eligible_action: 'apply_journaled_provider_completion' },

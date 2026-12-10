@@ -132,6 +132,8 @@ import {
   malformedChildCoverageComplete,
   partitionMalformedSourceWindow,
   buildStructuredMemoryProviderRequest,
+  buildSingleSourceProviderRequest,
+  parseSingleSourceUnitResponse,
   parseStructuredMemoryResponse,
   recoverMalformedTaggedOutput,
   selectRejectedTaggedFragments,
@@ -139,7 +141,7 @@ import {
 } from './malformed-output-recovery.js';
 import { createSessionCandidateAccounting, inspectSessionCandidateShape,
   repairSessionCandidateShapes } from './session-candidate-utils.js';
-import { canRepartitionExhaustedSessionLeaf, REPARTITION_SESSION_WINDOW } from './malformed-repartition-policy.js';
+import { planExhaustedSessionPartition, REPARTITION_SESSION_WINDOW, SESSION_SINGLE_SOURCE_CONTRACT } from './malformed-repartition-policy.js';
 import {
   shouldVerifyPersistedPartialSessionRecords,
   verifyPersistedPartialSessionRecords,
@@ -456,7 +458,15 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
     // Preflight the final rendered prompt, not the inexpensive raw-message
     // chunk used by catch-up scheduling. Stored-memory and roster framing can
     // otherwise push a seemingly safe source window past the provider limit.
-    const responseLength = settings.session_response_length ?? 500;
+    const isSingleSourceLeaf = execution.recovery.source_contract === SESSION_SINGLE_SOURCE_CONTRACT;
+    if (isSingleSourceLeaf && (!execution.recovery.controller_owned
+      || !execution.provider.parent_obligation_id || sourceMessages.length !== 1)) {
+      throw Object.assign(new Error('Session source decision requires exactly its declared one-message leaf.'), {
+        code: 'SME_SESSION_SINGLE_SOURCE_SCOPE_MISMATCH', sme_origin: 'internal_invariant',
+      });
+    }
+    const responseLength = isSingleSourceLeaf
+      ? Math.min(settings.session_response_length ?? 500, 256) : settings.session_response_length ?? 500;
     const rosterText = formatCanonicalRosterForPrompt(buildCanonicalRoster(getContext()));
     const renderPrompt = (messages) => applyPromptOverride(
       buildSessionExtractionPrompt(
@@ -481,7 +491,13 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
     const runProviderProfile = providerMetadata?.catch_up_checkpoint?.run_manifest?.provider_profile;
     const useSimpleJsonFallback = runProviderProfile?.signature === providerConfigSignature
       && runProviderProfile?.selected_protocol === 'simple_json_records_v1';
-    const primaryProviderRequest = buildStructuredMemoryProviderRequest(prompt, {
+    const singleSourcePlan = isSingleSourceLeaf ? buildSingleSourceProviderRequest(
+      buildRecoverySourceUnits(sourceMessages)[0], {
+        tier: 'session', capabilities: providerCapabilities, implicitCitation: true,
+      }) : null;
+    const primaryProviderRequest = singleSourcePlan
+      ? { ...singleSourcePlan, protocol: singleSourcePlan.expected_output_format }
+      : buildStructuredMemoryProviderRequest(prompt, {
       tier: 'session', owner: null, sourceMessageCount: sourceMessages.length, capabilities: {
         ...providerCapabilities, simple_json_records: useSimpleJsonFallback,
       },
@@ -521,6 +537,16 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
     const emitLifecycleEvent = pipeline.emitLifecycleEvent;
     const beginPhysicalAttempt = pipeline.beginAttempt;
     const localRepartition = execution.provider.selected_recovery_action === REPARTITION_SESSION_WINDOW;
+    if (isSingleSourceLeaf) {
+      const declared = await pipeline.getCanonicalObligation();
+      if (declared?.source_contract !== SESSION_SINGLE_SOURCE_CONTRACT
+        || declared.source_fingerprint !== coverageBase.source_fingerprint) {
+        throw Object.assign(new Error('Session source decision does not match its durably declared leaf.'), {
+          code: 'SME_SESSION_SINGLE_SOURCE_SCOPE_MISMATCH', sme_origin: 'internal_invariant',
+          sme_obligation_id: leafObligationId,
+        });
+      }
+    }
     if (execution.controller.lifecycle_required && !localRepartition) await emitLifecycleEvent('obligation_registered', {
       exact_reason_code: 'provider_request_not_started',
       next_eligible_action: 'dispatch_provider_request',
@@ -543,7 +569,7 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
         ...patch,
       });
     };
-    const declareRecoveryChildren = async (partitions, reason, parentAttemptId) => {
+    const declareRecoveryChildren = async (partitions, reason, parentAttemptId, plan = null) => {
       await emitLifecycleEvent('recovery_children_declared', {
         children: partitions.map((child) => {
           const childRange = sourceRange(child);
@@ -552,6 +578,7 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
             obligation_id: `${rootObligationId}:leaf:${childRange.start}-${childRange.end}:${fingerprint}`,
             tier: 'session', owner: null,
             source_range: childRange, source_fingerprint: fingerprint,
+            ...(plan === 'single_source_leaves' ? { source_contract: SESSION_SINGLE_SOURCE_CONTRACT } : {}),
           };
         }),
       });
@@ -565,6 +592,7 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
         root_obligation_id: rootObligationId,
         source_range: { start: range.start, end: range.end, message_count: range.message_count },
         repartition_reason: reason,
+        repartition_plan: plan,
         producing_attempt_id: parentAttemptId ?? null,
         next_eligible_recovery_action: 'dispatch_provider_request',
         provider_call_required: true,
@@ -790,9 +818,11 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
     if (localRepartition) {
       pipeline.requireSelectedAction(REPARTITION_SESSION_WINDOW);
       const canonical = await pipeline.getCanonicalObligation();
-      const children = partitionMalformedSourceWindow(sourceMessages);
+      const plan = planExhaustedSessionPartition(canonical, malformedRecoveryDepth);
+      const children = plan === 'single_source_leaves' ? sourceMessages.map((message) => [message])
+        : plan === 'balanced_windows' ? partitionMalformedSourceWindow(sourceMessages) : [];
       if (!execution.recovery.controller_owned
-        || !canRepartitionExhaustedSessionLeaf(canonical, malformedRecoveryDepth)
+        || !plan
         || canonical.source_fingerprint !== coverageBase.source_fingerprint
         || canonical.source_range.start !== range.start || canonical.source_range.end !== range.end
         || canonical.source_range.message_count !== sourceMessages.length || !children.length) {
@@ -801,7 +831,7 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
           sme_obligation_id: leafObligationId,
         });
       }
-      await declareRecoveryChildren(children, canonical.exact_reason_code, canonical.provider_attempt_lineage.at(-1));
+      await declareRecoveryChildren(children, canonical.exact_reason_code, canonical.provider_attempt_lineage.at(-1), plan);
     }
     if (!preflight.fits) {
       healthUpdate({ provider_outcome: 'locally_prevented', preflight: { ...preflight, prevented: true, resized_or_repartitioned: true } });
@@ -934,7 +964,7 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
       };
       await execution.hooks.recovery_epoch_initialized(restoredResumeEpoch);
     }
-    if (!automaticFragmentRecovery && resumeEligibility?.blocked === true) {
+    if (!singleSourcePlan && !automaticFragmentRecovery && resumeEligibility?.blocked === true) {
       await emitLifecycleEvent('obligation_blocked', {
         exact_reason_code: resumeEligibility.reason_code
           ?? 'all_recovery_stages_exhausted_for_unchanged_inputs',
@@ -959,7 +989,7 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
       }) : null;
     const journalReplayMode = Boolean(journaledCurrentCompletion?.response_text != null
       && execution.provider.selected_recovery_action === 'apply_journaled_provider_completion');
-    const recoveryOnlyMode = !automaticFragmentRecovery
+    const recoveryOnlyMode = !singleSourcePlan && !automaticFragmentRecovery
       && (execution.provider.resumed_pending_obligation && Boolean(resumeRecoveryState)
         || resumeEligibility?.eligible_action === 'single_source_unit_regeneration');
     if (journalReplayMode) {
@@ -1053,6 +1083,7 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
         response = await pipeline.executeSelectedAction('dispatch_provider_request',
           async () => generateMemoryExtract(primaryProviderRequest.prompt, {
             responseLength,
+            ...(singleSourcePlan ? { task: 'session-single-source-decision' } : {}),
             systemPrompt: primaryProviderRequest.systemPrompt,
             providerConstraints: primaryProviderRequest.providerConstraints,
           }), { attempt_id: providerAttempt?.attempt_id });
@@ -1141,11 +1172,38 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
       smLog('[Smart Memory Enhanced] Session extraction response:', response);
       healthUpdate({ response_received: true, parser_outcome: 'not_started' });
     }
-    const primaryStructuredResult = !recoveryOnlyMode
+    const singleSourceResult = singleSourcePlan ? parseSingleSourceUnitResponse(response, {
+      tier: 'session', parse: parseSessionOutput, implicitCitation: true,
+    }) : null;
+    const primaryStructuredResult = singleSourceResult ?? (!recoveryOnlyMode
       && primaryProviderRequest.protocol !== 'tagged_lines_v1'
       ? parseStructuredMemoryResponse(response, { tier: 'session', parse: parseSessionOutput,
         sourceMessageCount: sourceMessages.length })
-      : null;
+      : null);
+    if (singleSourceResult && !singleSourceResult.accepted) {
+      const reason = 'single_source_contract_invalid';
+      finishProviderAttempt(providerMetadata, providerAttempt, {
+        terminal_outcome: 'provider_response_malformed', malformed_reason: reason,
+        recovery_stage: 'single_source_unit_regeneration', recoverable: true,
+        requested_output_format: singleSourcePlan.expected_output_format,
+        actual_output_format: singleSourceResult.actual_format, parser_selected: singleSourceResult.parser_path,
+        total_candidate_count: singleSourceResult.candidate_count,
+        rejected_candidate_count: singleSourceResult.candidate_count,
+        rejection_reasons: singleSourceResult.reason_codes,
+      });
+      await pipeline.applyProviderCompletion({
+        attempt_id: providerAttempt.attempt_id, terminal: false, reason_code: reason,
+        next_action: 'dispatch_provider_request',
+        parser_outcome: { status: 'rejected', accepted_candidate_ids: [], rejected_fragment_ids: [], reason_code: reason },
+        validation_outcome: { status: 'not_applicable', accepted_candidate_ids: [] },
+        persistence_outcome: { status: 'not_required', durable_record_ids: [],
+          durable_record_candidate_map: {}, source_provenance: {} },
+      });
+      throw Object.assign(new Error('Session single-source response did not follow its bounded decision contract.'), {
+        code: 'SME_MALFORMED_PROVIDER_OUTPUT', sme_reason_code: reason, sme_operational_pause: true,
+        sme_obligation_id: leafObligationId, sme_request_diagnostics: { provider_call_required: true },
+      });
+    }
     if (!recoveryOnlyMode && (String(response ?? '').trim().toUpperCase() === 'NONE'
       || primaryStructuredResult?.explicit_none === true)) {
       finishProviderAttempt(providerMetadata, providerAttempt, { terminal_outcome: 'completed_no_candidates' });
@@ -1382,6 +1440,15 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
             }
           }
         }
+        if (execution.recovery.controller_owned && recoveryError?.code === 'SME_MALFORMED_PROVIDER_OUTPUT'
+          && planExhaustedSessionPartition(await pipeline.getCanonicalObligation(), malformedRecoveryDepth)) {
+          throw Object.assign(new Error('Session recovery can continue with a local source partition.'), {
+            code: 'SME_SESSION_LOCAL_REPARTITION_REQUIRED', sme_operational_pause: true,
+            sme_reason_code: 'exhausted_window_can_be_repartitioned', sme_obligation_id: leafObligationId,
+            sme_request_diagnostics: { next_eligible_recovery_action: REPARTITION_SESSION_WINDOW,
+              provider_call_required: false },
+          });
+        }
         throw recoveryError;
       }
       const terminalRecoveryAttempt = [...(providerMetadata?.live_memory_health
@@ -1518,8 +1585,8 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
     } else {
       const responseShape = primaryStructuredResult?.accepted ? {
         parser_accepted_record_count: parsedCandidates.length,
-        structurally_rejected_record_count: primaryStructuredResult.rejected_count,
-        structural_candidate_count: primaryStructuredResult.candidate_count,
+        structurally_rejected_record_count: primaryStructuredResult.rejected_count ?? 0,
+        structural_candidate_count: primaryStructuredResult.candidate_count ?? parsedCandidates.length,
         prose_before_structure: false, prose_after_structure: false,
         modifier_locally_normalizable_count: 0,
       } : analyzeMalformedResponse(response, { tier: 'session' });

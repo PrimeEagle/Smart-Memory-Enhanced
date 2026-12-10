@@ -1,4 +1,5 @@
 import { createMemorizeTierOutcome } from './memorize-tier-outcome.js';
+import { REPARTITION_SESSION_WINDOW } from './malformed-repartition-policy.js';
 
 /**
  * Typed boundary around Session's extraction worker. The worker may still
@@ -23,6 +24,13 @@ export async function executeSessionTier(messages, abortCheck = null, options = 
     if (error?.name === 'AbortError' || error?.code === 'SME_CANCELLED') {
       return createMemorizeTierOutcome({ kind: 'cancelled',
         reason_code: error?.code ?? 'cancelled', evidence: error?.sme_request_diagnostics });
+    }
+    if (error?.code === 'SME_SESSION_LOCAL_REPARTITION_REQUIRED') {
+      return createMemorizeTierOutcome({ kind: 'malformed_recoverable',
+        reason_code: error.sme_reason_code, next_action: REPARTITION_SESSION_WINDOW,
+        provider_call_required: false, evidence: error.sme_request_diagnostics,
+        value: { obligation_id: error.sme_obligation_id ?? null },
+      });
     }
     if (error?.sme_recovery_blocked === true || error?.code === 'SME_RECOVERY_CHANGE_REQUIRED') {
       return createMemorizeTierOutcome({ kind: 'blocked',

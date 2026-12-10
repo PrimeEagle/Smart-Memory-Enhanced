@@ -22,6 +22,8 @@ const DEFINITIONS = [
   ['manual_pause_now', 'operator', false, null],
   ['manual_stop_at_checkpoint', 'operator', false, null],
   ['startup_owner_reconciled', 'recovery', true, null],
+  ['exhausted_window_can_be_repartitioned', 'recovery', true, 'repartition_session_window'],
+  ['single_source_contract_invalid', 'validation', true, 'dispatch_provider_request'],
   ['already_running', 'operator', false, null],
   ['recovery_request_budget_reached_with_pending_children', 'recovery', true, 'dispatch_provider_request'],
   ['recovery_stage_ladder_exhausted', 'recovery', true, 'dispatch_provider_request'],

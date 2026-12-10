@@ -46,6 +46,7 @@ export function createMemorizeExecutionContext(input = {}) {
       automatic_budget: input.recovery?.automatic_budget ?? null,
       automatic_depth: Number(input.recovery?.automatic_depth ?? 0),
       controller_owned: input.recovery?.controller_owned === true,
+      source_contract: input.recovery?.source_contract ?? null,
     }),
     hooks: Object.freeze({
       obligation_event: input.hooks?.obligation_event ?? noopAsync,

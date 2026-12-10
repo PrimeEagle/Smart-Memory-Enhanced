@@ -964,7 +964,7 @@ for (const mode of ['no-update', 'record', 'receipt-failure', 'transport-failure
   'response-citations-verifier-error', 'response-all-rejected-shape', 'response-all-rejected-provenance',
   'response-source-shape-long', 'response-source-shape-short',
   'truncated-structured-repartition', 'truncated-settlement-interruption',
-  'structural-ladder-repartition', 'structural-ladder-reload']) {
+  'structural-ladder-repartition', 'structural-ladder-reload', 'structural-ladder-unit-recovery', 'structural-ladder-unit-budget']) {
 test(mode === 'record' ? 'both adapters replay local write failures and Session retries transport after reload'
   : mode === 'internal-session-retry' ? 'internal Session retry settles every attempt before the next registration'
     : mode === 'internal-session-retry-invalid-json-citations' ? 'Session does not persist a native JSON claim with mixed in-window and invalid citations'
@@ -972,6 +972,8 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
     : mode === 'truncated-settlement-interruption' ? 'Session restores the split decision after interruption before publishing children'
     : mode === 'structural-ladder-repartition' ? 'Session splits after three structural failures without a fourth parent request'
     : mode === 'structural-ladder-reload' ? 'an exhausted Session leaf resumes with local partition before any provider request'
+    : mode === 'structural-ladder-unit-recovery' ? 'a six-message exhausted Session child resumes through durable one-message leaves'
+    : mode === 'structural-ladder-unit-budget' ? 'a malformed one-message Session leaf stays pending and cannot bypass the request cap'
     : mode === 'response-shape-replay' ? 'Session saves both derived records from a retained reply with stable IDs and no retransmission'
     : mode === 'response-shape-citations' ? 'Session independently repairs citations for both parts and saves them under the original parser identity'
     : mode === 'response-shape-citations-partial' ? 'Session does not transfer one split part’s repaired citation to its sibling'
@@ -1072,7 +1074,8 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
           changed_recovery_dimensions: ['source_range'],
         } : {}),
       },
-      recovery: { controller_owned: selected !== null, malformed_depth: selected?.recovery_depth },
+      recovery: { controller_owned: selected !== null, malformed_depth: selected?.recovery_depth,
+        source_contract: selected?.obligation?.source_contract },
       hooks: {
         obligation_event: async (event) => (await persist(() => {
           if (event.type === 'recovery_children_declared' && interruptSplit) {
@@ -1320,7 +1323,9 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
     const recordId = 'saved-bicycle';
     let failOwnerWrite = producesRecord && !reconcileJournal;
     const writeFailure = new Error('scripted owner storage failure');
-    const runLongterm = (page, action) => extractAndStoreMultiOwnerMemories(['A', 'B'], messages, null, {
+    const singleSourceRecovery = mode.startsWith('structural-ladder-unit-');
+    const longtermMessages = singleSourceRecovery ? messages.slice(0, 12) : messages;
+    const runLongterm = (page, action) => extractAndStoreMultiOwnerMemories(['A', 'B'], longtermMessages, null, {
       executionContext: makeExecutionContext(page, action),
       preparePersistencePlan: (owner, records) => {
         assert.equal(producesRecord, true);
@@ -1407,7 +1412,7 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
       let outcome;
       if (failOwnerWrite) {
         await assert.rejects(run, (error) => error.cause === writeFailure || error === writeFailure);
-        const range = { start: 0, end: 19 };
+        const range = { start: 0, end: longtermMessages.length - 1 };
         assert.equal(selectMemorizeSourceTierWork(saved.ledger, range, ['longterm'])
           .longterm.obligation.next_eligible_action, 'apply_journaled_provider_completion');
         assert.equal(loadCharacterEntityRegistry('A')[0].id, 'entity-bicycle');
@@ -1440,7 +1445,7 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
       assert.equal(saved.catch_up_checkpoint.next_source_offset, producesRecord ? 0 : 20);
       assert.equal(selectMemorizeSourceTierWork(
         saved.catch_up_checkpoint.run_manifest.obligation_ledger,
-        { start: 0, end: 19 }, ['longterm']).longterm.dispatch, false);
+        { start: 0, end: longtermMessages.length - 1 }, ['longterm']).longterm.dispatch, false);
       if (malformedLongTerm) {
         const reloaded = structuredClone(saved);
         const parent = exportProviderCompletionJournal(reloaded).entries
@@ -1481,7 +1486,7 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
         context = { ...context, chatMetadata: { [META_KEY]: metadata } };
         globalThis.smeTestExtractionContext = context;
         transaction = beginCatchUpTransaction(context, { page_instance_id: 'page:reloaded' });
-        const range = { start: 0, end: 19 };
+        const range = { start: 0, end: longtermMessages.length - 1 };
         const work = selectMemorizeSourceTierWork(metadata.ledger, range, enabled_tiers);
         assert.equal(work.longterm.dispatch, false);
         assert.equal(work.session.dispatch, true);
@@ -1605,6 +1610,110 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
           assert.deepEqual(reloaded.saved_records.map((record) => record.id), [recordId]);
           assert.equal(calls, 1);
           assert.equal(sessionCalls, 1);
+          return;
+        }
+        if (singleSourceRecovery) {
+          const exhaustUnitBudget = mode === 'structural-ladder-unit-budget';
+          const sessionRange = { start: 0, end: 11 };
+          const transmissions = [];
+          const runSession = (page, cancelled) => runSessionActionController({
+            read_ledger: () => metadata.ledger, source_range: sessionRange, cancelled,
+            extract: (selected) => {
+              const window = selected.obligation?.source_range ?? sessionRange;
+              return executeSessionTier(messages.slice(window.start, window.end + 1), null, {
+                executionContext: makeExecutionContext(page, selected.action, selected),
+              }, extractSessionMemories);
+            },
+            aggregate: () => persist(() => aggregateMemorizeObligationParents(metadata.ledger)),
+          });
+          const reload = () => {
+            rollbackCatchUpTransaction(transaction);
+            metadata = structuredClone(saved);
+            metadata.catch_up_checkpoint.run_manifest.obligation_ledger = metadata.ledger;
+            context = { ...context, chatMetadata: { [META_KEY]: metadata } };
+            globalThis.smeTestExtractionContext = context;
+            transaction = beginCatchUpTransaction(context, { page_instance_id: 'page:unit-resume' });
+          };
+          globalThis.smeTestSessionProvider = async (prompt, { task, responseLength }) => {
+            const running = Object.values(saved.ledger.obligations).find((item) =>
+              item.tier === 'session' && item.current_state === 'provider_running');
+            assert.ok(running, 'each provider call requires a durable reservation');
+            const { start, end } = running.source_range;
+            transmissions.push([start, end]);
+            if (start === 0 && (end === 11 || end === 5)) {
+              if (task === 'session-malformed-minimal-record-regeneration') {
+                return '[detail:2:session:unknown=1:sources=3] A left the spare key on the kitchen table.';
+              }
+              if (task === 'session-malformed-structured-json-regeneration') return JSON.stringify({
+                records: [{ type: 'detail', content: 'Private fixture record', source_indices: [99] }],
+              });
+              return '{"items":[]}';
+            }
+            if (start === end) {
+              assert.equal(task, 'session-single-source-decision');
+              assert.match(prompt, /RECORD\|type\|supported claim/);
+              assert.match(prompt, /Only the source message below is in scope/);
+              assert.ok(responseLength <= 256);
+              if (exhaustUnitBudget) return 'RECORD|detail|not|a valid decision';
+              return start === 3 ? 'RECORD|detail|A left the spare key on the kitchen table.' : 'NONE';
+            }
+            assert.deepEqual([start, end], [6, 11]);
+            return 'NONE';
+          };
+          const before = await runSession('unit-before-reload', () => transmissions.length >= 6);
+          assert.notEqual(before.status, 'complete');
+          assert.deepEqual(transmissions, [[0, 11], [0, 11], [0, 11], [0, 5], [0, 5], [0, 5]]);
+          reload();
+          metadata.catch_up_checkpoint.status = 'blocked_reconciliation_required';
+          const eligibility = evaluateCatchUpResumePreflight(metadata.catch_up_checkpoint, metadata).eligibility;
+          assert.equal(eligibility.next_eligible_action, 'repartition_session_window');
+          assert.equal(eligibility.eligible, true);
+          if (exhaustUnitBudget) {
+            for (let index = 0; index < 3; index++) {
+              assert.equal((await runSession('bad-unit')).status, 'paused');
+              assert.equal(transmissions.length, 7 + index);
+              assert.equal(saved.sessionMemories?.length ?? 0, 0);
+              reload();
+              metadata.catch_up_checkpoint.status = 'awaiting_manual_resume';
+            }
+            const preflight = evaluateCatchUpResumePreflight(metadata.catch_up_checkpoint, metadata);
+            assert.equal(preflight.eligibility.eligible, false, JSON.stringify({
+              eligibility: preflight.eligibility, pending: preflight.authority.pending_obligation?.source_range,
+              states: Object.values(metadata.ledger.obligations).filter((item) => item.tier === 'session')
+                .map((item) => [item.source_range, item.current_state, item.next_eligible_action, item.budget_state]),
+            }));
+            assert.equal(preflight.eligibility.reason, 'logical_obligation_attempt_budget_exhausted');
+            assert.equal((await runSession('blocked-unit')).status, 'paused');
+            assert.deepEqual(transmissions.slice(6), [[0, 0], [0, 0], [0, 0]]);
+            assert.equal(saved.catch_up_checkpoint.next_source_offset, 0);
+            const consistency = inspectProviderCompletionConsistency({ metadata: saved, ledger: saved.ledger,
+              provider_audit: saved.live_memory_health.provider_attempt_audit });
+            assert.equal(consistency.consistent, true, JSON.stringify(consistency.violations));
+            return;
+          }
+          const partial = await runSession('unit-before-second-reload', () => transmissions.length >= 10);
+          assert.equal(partial.history[0].selected.provider_call_required, false);
+          assert.equal(partial.history[0].result.evidence.repartition_plan, 'single_source_leaves');
+          assert.deepEqual(saved.sessionMemories[0].source_message_indices, [3]);
+          const savedId = saved.sessionMemories[0].id;
+          reload();
+          assert.equal((await runSession('unit-finish')).status, 'complete');
+          assert.deepEqual(transmissions.slice(6), [[0, 0], [1, 1], [2, 2], [3, 3], [4, 4], [5, 5], [6, 11]]);
+          assert.deepEqual(saved.sessionMemories.map((record) => record.id), [savedId]);
+          const jsonRetry = saved.live_memory_health.provider_attempt_audit.recent_attempts.find((attempt) =>
+            attempt.tier === 'session' && attempt.request_kind === 'structured_json_regeneration');
+          assert.equal(jsonRetry.rejected_candidate_count, 1);
+          assert.deepEqual(jsonRetry.candidate_rejections[0].reason_codes, ['source_provenance_outside_window']);
+          assert.equal(JSON.stringify(jsonRetry.candidate_rejections).includes('Private fixture record'), false);
+          metadata.catch_up_checkpoint.run_manifest.obligation_ledger = metadata.ledger;
+          stageMemorizeSourceCheckpoint(metadata.catch_up_checkpoint, coverageOptions);
+          await saveChatMetadata(context);
+          await commitCatchUpTransaction(transaction);
+          assert.equal(saved.catch_up_checkpoint.next_source_offset, 12);
+          const consistency = inspectProviderCompletionConsistency({ metadata: saved, ledger: saved.ledger,
+            provider_audit: saved.live_memory_health.provider_attempt_audit });
+          assert.equal(consistency.consistent, true, JSON.stringify(consistency.violations));
+          assert.equal(calls, 1, 'completed Long-Term work must not be repeated');
           return;
         }
         if (repartition) {

@@ -125,7 +125,7 @@ export function selectRecoveryPresentation(input = {}) {
   const intentionallyStopped = isOperatorMemorizeStop(checkpoint.run_manifest?.terminal_reason_code);
   const reconstructing = resumeEligibility.decision === 'reconstruct_successor_from_committed_boundary';
   const providerText = authority?.next_executable_action === 'repartition_session_window'
-    ? ' Resume first splits the exhausted Session window locally. Only the new child windows can send requests.'
+    ? ' Resume first partitions the exhausted Session window locally, down to individual messages if needed. Only new children can send requests.'
     : recovery?.exact_recovery_stage === 'single_source_unit_regeneration'
     ? ' Remaining malformed output will be retried one source message at a time; each validated result is saved before the next message.'
     : recovery?.exact_pending_obligation

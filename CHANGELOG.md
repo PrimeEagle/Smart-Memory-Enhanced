@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.118] - 2026-12-10
+
+- Fixed a Memorize Chat recovery dead end when a Session window exhausted its request budget and was too small to split into two multi-message windows. Resume can now save a plan of one-message recovery steps without retrying the exhausted window or repeating completed work.
+- One-message recovery asks the model for a claim or an explicit no-update response; Smart Memory Enhanced supplies the source citation and metadata. Each step still has a bounded request budget.
+- Resume, diagnostics, and the Session controller now select pending work in source order, so a later sibling no longer hides an earlier blocker.
+- Structured JSON retry diagnostics identify rejected fields and citation errors without exposing chat text. Added integration coverage for interrupted recovery, saved-leaf reuse, and the request cap.
+
 ## [0.9.117] - 2026-12-09
 
 - Fixed Memorize Chat getting stuck on **Repairing Incomplete Run** after a reboot or browser restart. Startup reconciles stale controller, transaction, and provider state and saves the repair before enabling Resume or sending more requests.

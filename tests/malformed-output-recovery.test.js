@@ -6,6 +6,7 @@ import {
   MALFORMED_RECOVERY_LIMITS,
   analyzeMalformedResponse,
   buildChangedDimensionRegenerationPrompt,
+  buildCandidateRejectionEvidence,
   buildCompactFormatRepairPrompt,
   buildFragmentDecisionRecoveryPrompt,
   buildMinimalRecordRegenerationPrompt,
@@ -31,6 +32,31 @@ import { buildRecoverySourceUnits } from '../owner-applicability.js';
 
 const validLongterm = '[fact:2:permanent:sources=0] The garden gate is locked.';
 const validSession = '[detail:2:session:sources=0] The garden gate is currently locked.';
+
+test('structured rejection evidence lists only rejected fields and never includes claim text', () => {
+  const response = JSON.stringify({ records: [
+    { type: 'detail', content: 'Private valid memory.', source_indices: [0] },
+    { type: ['detail'], content: { secret: 'not a string' }, source_indices: [] },
+    { type: 'detail', content: 'Private rejected memory.', source_indices: [0, 3] },
+  ] });
+  const evidence = buildCandidateRejectionEvidence(response, { tier: 'session', sourceMessageCount: 2 });
+  assert.deepEqual(evidence.map((item) => [item.candidate_index, item.reason_codes]), [
+    [1, ['type_must_be_string', 'content_must_be_string', 'missing_source_provenance']],
+    [2, ['source_provenance_outside_window']],
+  ]);
+  assert.doesNotMatch(JSON.stringify(evidence), /Private|secret/);
+});
+
+test('implicit single-source decisions cannot override the application-assigned citation', () => {
+  const parse = (response) => parseSingleSourceUnitResponse(response, {
+    tier: 'session', parse: parseSessionOutput, implicitCitation: true,
+  });
+  assert.deepEqual(parse('RECORD|detail|The garden gate is locked.').records[0].source_message_indices, [0]);
+  assert.equal(parse('RECORD|detail|5|The garden gate is locked.').accepted, false);
+  assert.deepEqual(parse('{"decision":"RECORD","type":"detail","claim":"The garden gate is locked.","source_indices":[5]}')
+    .reason_codes, ['unexpected_single_source_decision_field']);
+  assert.equal(parse('NONE').explicit_none, true);
+});
 
 test('fragment decision recovery keeps exact identities and constructs metadata locally', () => {
   const fragments = [

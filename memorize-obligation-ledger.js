@@ -38,6 +38,12 @@ const SAFE_STATES = new Set(['durably_committed', 'explicit_no_update']);
 const ACTIONABLE_STATES = new Set(['unattempted', 'pending_recovery', 'operationally_paused', 'blocked']);
 const nowValue = (value) => Number.isFinite(Number(value)) ? Number(value) : Date.now();
 
+/** Follow source order, not the order in which a recovery subtree was declared. */
+export function compareMemorizeSourceOrder(left, right) {
+  const start = (item) => item?.source_range?.start ?? Number.MAX_SAFE_INTEGER;
+  return start(left) - start(right);
+}
+
 // One action contract is shared by the reducer, scheduler, diagnostics, and
 // Resume projection. Unknown actions fail closed instead of being guessed from
 // the obligation state by each consumer.
@@ -320,6 +326,7 @@ export function transitionMemorizeObligation(ledgerValue, input = {}, transition
     owner: input.owner ?? prior.owner ?? null,
     source_range: range,
     source_fingerprint: input.source_fingerprint ?? prior.source_fingerprint ?? null,
+    source_contract: prior.source_contract ?? input.source_contract ?? null,
     parent_obligation_id: input.parent_obligation_id ?? prior.parent_obligation_id ?? null,
     expected_child_obligation_ids: [...new Set(input.expected_child_obligation_ids ?? prior.expected_child_obligation_ids ?? [])],
     provider_attempt_lineage: [...new Set([
@@ -1566,7 +1573,7 @@ export function projectMemorizeObligationLedger(ledgerValue) {
   const actionable = pending.filter((item) => !(item.expected_child_obligation_ids?.length)
     && ACTIONABLE_STATES.has(item.current_state)
     && item.exact_reason_code && item.next_eligible_action
-    && getMemorizeActionContract(item.next_eligible_action));
+    && getMemorizeActionContract(item.next_eligible_action)).sort(compareMemorizeSourceOrder);
   const running = pending.filter((item) => item.current_state === 'provider_running');
   const paused = pending.filter((item) => item.current_state === 'operationally_paused');
   const blocked = pending.filter((item) => item.current_state === 'blocked');
