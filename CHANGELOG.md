@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.119] - 2026-12-18
+
+- Memorize Chat now continues automatically from a saved checkpoint when the same safety checks used by **Resume Incomplete Run** authorize the next action. It keeps the same logical run and request limits.
+- Automatic continuation stops when recovery is blocked or returns to the same checkpoint without progress. **Pause now** and **Stop after checkpoint** still require manual Resume.
+- Saved finalization phases and Short-Term summary progress count as forward progress, even if the source message offset stays the same.
+- Added integration coverage for automatic continuation after malformed Session output, preservation of completed work, and enforcement of the provider request cap.
+
 ## [0.9.118] - 2026-12-10
 
 - Fixed a Memorize Chat recovery dead end when a Session window exhausted its request budget and was too small to split into two multi-message windows. Resume can now save a plan of one-message recovery steps without retrying the exhausted window or repeating completed work.

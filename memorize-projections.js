@@ -122,7 +122,8 @@ export function selectRecoveryPresentation(input = {}) {
   const finalizationText = finalization?.completed_phase_count
     ? ` ${finalization.completed_phase_count} finalization phase${finalization.completed_phase_count === 1 ? '' : 's'} are safely committed${finalization.active_phase ? `; retrying ${formatIdentifier(finalization.active_phase, 'pending phase')}` : ''}.` : '';
   const operatorActionRequired = resumeEligibility.eligible !== true;
-  const intentionallyStopped = isOperatorMemorizeStop(checkpoint.run_manifest?.terminal_reason_code);
+  const stopReason = checkpoint.run_manifest?.terminal_reason_code;
+  const intentionallyStopped = stopReason === 'manual_cancel' || isOperatorMemorizeStop(stopReason);
   const reconstructing = resumeEligibility.decision === 'reconstruct_successor_from_committed_boundary';
   const providerText = authority?.next_executable_action === 'repartition_session_window'
     ? ' Resume first partitions the exhausted Session window locally, down to individual messages if needed. Only new children can send requests.'

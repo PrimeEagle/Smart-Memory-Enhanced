@@ -792,13 +792,15 @@ test('developer tooling exposes a provider-free canonical idempotence check', ()
   assert.match(settings, /forceIdempotenceCheck/);
   assert.match(settings, /if \(isCatchUpRunning\(\)\) return;/);
   assert.match(settings, /#sme_cancel_catch_up'\)\.hide\(\)\.prop\('disabled', false\)/);
-  assert.match(settings, /Completion must become observable before optional runtime cleanup/);
+  assert.match(settings, /The run engine retains cross-tab ownership between controller attempts/);
+  assert.match(settings, /readContinuation: \(attempt, outcome\)/);
+  assert.doesNotMatch(settings, /smeResumeRequested/);
   assert.match(settings, /cleanupMemorizeRuntime\(controllerRuntime/);
   assert.match(settings, /Cleanup warning \(\$\{warning\.resource_name\}/);
   assert.match(settings, /#sme_run_idempotence_check'\)\.prop\('disabled', true\)/);
   assert.match(settings, /#sme_run_idempotence_check'\)\.prop\('disabled', false\)/);
   assert.match(settings, /renderIdempotenceResult\(savedResult\);\s*\$\('#sme_export_diagnostics'\)\.prop\('disabled', !getExportableDiagnostics\(\)\);/s);
-  assert.match(settings, /ctrl\.extractionRunning = false;\s*ctrl\.compactionRunning = false;\s*catchUpUiRunning = false;[\s\S]*?ctrl\.catchUpCancelled = false;\s*ctrl\.catchUpStopReason = null;\s*await cleanupMemorizeRuntime\(controllerRuntime/s);
+  assert.match(settings, /await cleanupMemorizeRuntime\(controllerRuntime[\s\S]*?ctrl\.extractionRunning = false;\s*ctrl\.compactionRunning = false;\s*catchUpUiRunning = false;/);
   assert.match(settings, /Every catch-up needs one local stabilization audit/);
   assert.match(settings, /automatic_post_catchup_stabilization/);
   assert.match(settings, /automatic_stabilization_hash_timeline/);

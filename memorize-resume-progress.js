@@ -39,6 +39,9 @@ export function snapshotMemorizeResumeProgress({ checkpoint = null, ledger = nul
     next_source_offset: Number(checkpoint?.next_source_offset ?? 0),
     committed_chunk_count: Number(checkpoint?.run_manifest?.cumulative_chunk_count ?? 0),
     pending_obligation_count: Number(projection.pending_obligation_count ?? 0),
+    committed_finalization_phases: Object.keys(checkpoint?.finalization?.completed_phases ?? {}).sort(),
+    committed_summary_boundary: Number(checkpoint?.finalization?.shortterm_compaction_progress?.summary_end
+      ?? checkpoint?.finalization?.shortterm_post_commit_recovery_marker?.committed_boundary ?? 0),
     captured_at: at,
   };
   return freeze(snapshot);
@@ -57,7 +60,10 @@ function sameCanonicalState(left, right) {
     && Number(left?.next_source_offset ?? 0) === Number(right?.next_source_offset ?? 0)
     && Number(left?.committed_chunk_count ?? 0) === Number(right?.committed_chunk_count ?? 0)
     && Number(left?.pending_obligation_count ?? 0)
-      === Number(right?.pending_obligation_count ?? 0);
+      === Number(right?.pending_obligation_count ?? 0)
+    && JSON.stringify(left?.committed_finalization_phases ?? [])
+      === JSON.stringify(right?.committed_finalization_phases ?? [])
+    && Number(left?.committed_summary_boundary ?? 0) === Number(right?.committed_summary_boundary ?? 0);
 }
 
 export function deriveMemorizeResumeProgress(before, after, input = {}) {
@@ -85,6 +91,11 @@ export function deriveMemorizeResumeProgress(before, after, input = {}) {
   }
   if (Number(after?.pending_obligation_count ?? 0)
     < Number(before?.pending_obligation_count ?? 0)) reasons.push('pending_obligation_count_decreased');
+  if ((after?.committed_finalization_phases ?? []).some((phase) =>
+    !(before?.committed_finalization_phases ?? []).includes(phase))) reasons.push('finalization_phase_committed');
+  if (Number(after?.committed_summary_boundary ?? 0) > Number(before?.committed_summary_boundary ?? 0)) {
+    reasons.push('shortterm_summary_boundary_advanced');
+  }
   const progress = reasons.length > 0;
   const actionExecuted = Number(after?.action_receipt_count ?? 0)
     > Number(before?.action_receipt_count ?? 0)

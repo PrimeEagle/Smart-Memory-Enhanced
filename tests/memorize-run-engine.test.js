@@ -38,3 +38,22 @@ test('expected operational pauses become outcomes while unexpected exceptions st
   await assert.rejects(() => engine.execute({}, async () => { throw new TypeError('bug'); }), /bug/);
 });
 
+test('automatic handoffs retain ownership, use explicit Resume, and stop on a repeated checkpoint', async () => {
+  const modes = [];
+  let owned = false;
+  let leases = 0;
+  const engine = createMemorizeRunEngine({
+    withOwnership: async (run) => { leases++; owned = true; try { return await run(); } finally { owned = false; } },
+    readContinuation: () => ({ continuation_key: 'same-safe-action' }),
+  });
+  const result = await engine.execute({ mode: 'initial' }, async (attempt) => {
+    assert.equal(owned, true);
+    modes.push([attempt.mode, attempt.automatic ?? false]);
+    return createMemorizeOutcome({ kind: 'paused', reason_code: 'tier_coverage_incomplete' });
+  });
+  assert.deepEqual(modes, [['initial', false], ['resume', true]]);
+  assert.equal(leases, 1);
+  assert.equal(result.kind, 'paused');
+  assert.equal(engine.active_invocation, null);
+});
+

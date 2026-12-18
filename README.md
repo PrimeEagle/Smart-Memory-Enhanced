@@ -330,6 +330,8 @@ During processing, **Pause now** abandons the active provider reply and keeps ev
 
 **Stop after checkpoint** finishes and saves the current unit of work before stopping. Some finalization units require more than one request, so this can take longer. Use **Resume Incomplete Run** after either stop; an intentional stop does not auto-resume on reload.
 
+For interruptions that don't require your input, Memorize Chat can continue from the saved checkpoint automatically. It uses the same safety checks and request limits as **Resume Incomplete Run**, and stops if the next action is blocked or recovery repeats the same checkpoint without making progress.
+
 New extraction windows and Short-Term summary passes use smaller source batches so there is less work between checkpoints. This can increase the number of requests, but does not lower your configured summary output budget.
 
 If memories already exist for one or more characters, a confirmation prompt appears before processing begins. Running Memorize Chat repeatedly on the same chat can introduce near-duplicate entries. Use **Forget This Chat** first if you want a clean re-run.

@@ -35,6 +35,8 @@ import { buildMemorizeControllerExit, captureMemorizePrimaryFailure,
 import { deriveMemorizeResumeProgress, snapshotMemorizeResumeProgress } from '../memorize-resume-progress.js';
 import { createMemoryRequestQueue, MEMORY_REQUEST_PAUSED } from '../memorize-stop-control.js';
 import { createMemorizeRecoveryScheduler } from '../memorize-recovery-scheduler.js';
+import { createMemorizeRunEngine, selectAutomaticMemorizeContinuation } from '../memorize-run-engine.js';
+import { createMemorizeOutcome } from '../memorize-outcome.js';
 
 const transactionUrl = new URL('../catchup-transaction.js', import.meta.url).href;
 const longtermRuntimeUrl = new URL('../multi-owner-longterm-runtime.js', import.meta.url).href;
@@ -361,6 +363,15 @@ for (const scenario of ['lost-response', 'registered-only', 'retained-response',
         recovery: { authoritative_recovery: authority }, manifest: checkpoint.run_manifest });
       assert.equal(presentation.disabled, false);
       assert.equal(presentation.auto_resume_eligible, true);
+      assert.ok(selectAutomaticMemorizeContinuation({ metadata: disk, runId: checkpoint.run_id }));
+      assert.equal(selectAutomaticMemorizeContinuation({ metadata: disk, runId: 'another-run' }), null);
+      assert.equal(selectAutomaticMemorizeContinuation({ metadata: disk, runId: checkpoint.run_id, busy: true }), null);
+      for (const reason of ['manual_pause_now', 'manual_stop_at_checkpoint']) {
+        const stopped = structuredClone(disk);
+        stopped.catch_up_checkpoint.run_manifest.terminal_reason_code = reason;
+        assert.equal(evaluateCatchUpResumePreflight(stopped.catch_up_checkpoint, stopped).eligibility.eligible, true);
+        assert.equal(selectAutomaticMemorizeContinuation({ metadata: stopped, runId: checkpoint.run_id }), null);
+      }
       const compact = selectDiagnosticsProjection({ current: {
         catch_up_recovery: projectCatchUpRecoveryDiagnostics({ metadata: disk }),
         startup_recovery: checkpoint.startup_recovery,
@@ -1614,6 +1625,7 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
         }
         if (singleSourceRecovery) {
           const exhaustUnitBudget = mode === 'structural-ladder-unit-budget';
+          let interruptedUnitOnce = false;
           const sessionRange = { start: 0, end: 11 };
           const transmissions = [];
           const runSession = (page, cancelled) => runSessionActionController({
@@ -1655,6 +1667,10 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
               assert.match(prompt, /Only the source message below is in scope/);
               assert.ok(responseLength <= 256);
               if (exhaustUnitBudget) return 'RECORD|detail|not|a valid decision';
+              if (start === 4 && !interruptedUnitOnce) {
+                interruptedUnitOnce = true;
+                return 'RECORD|detail|not|a valid decision';
+              }
               return start === 3 ? 'RECORD|detail|A left the spare key on the kitchen table.' : 'NONE';
             }
             assert.deepEqual([start, end], [6, 11]);
@@ -1664,18 +1680,30 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
           assert.notEqual(before.status, 'complete');
           assert.deepEqual(transmissions, [[0, 11], [0, 11], [0, 11], [0, 5], [0, 5], [0, 5]]);
           reload();
+          metadata.catch_up_checkpoint.run_id = logical_run_id;
           metadata.catch_up_checkpoint.status = 'blocked_reconciliation_required';
           const eligibility = evaluateCatchUpResumePreflight(metadata.catch_up_checkpoint, metadata).eligibility;
           assert.equal(eligibility.next_eligible_action, 'repartition_session_window');
           assert.equal(eligibility.eligible, true);
-          if (exhaustUnitBudget) {
-            for (let index = 0; index < 3; index++) {
-              assert.equal((await runSession('bad-unit')).status, 'paused');
-              assert.equal(transmissions.length, 7 + index);
-              assert.equal(saved.sessionMemories?.length ?? 0, 0);
+          let automaticContinuations = 0;
+          const runWithAutomaticRecovery = () => {
+            const engine = createMemorizeRunEngine({
+              readContinuation: () => selectAutomaticMemorizeContinuation({ metadata, runId: logical_run_id }),
+              onContinue: () => { automaticContinuations++; },
+            });
+            return engine.execute({ mode: 'resume' }, async () => {
+              const result = await runSession('automatic-units');
+              if (result.status !== 'paused') return result;
               reload();
+              metadata.catch_up_checkpoint.run_id = logical_run_id;
               metadata.catch_up_checkpoint.status = 'awaiting_manual_resume';
-            }
+              return createMemorizeOutcome({ kind: 'paused', resumable: true, reason_code: result.reason_code });
+            });
+          };
+          if (exhaustUnitBudget) {
+            assert.equal((await runWithAutomaticRecovery()).kind, 'paused');
+            assert.equal(automaticContinuations, 2);
+            assert.equal(saved.sessionMemories?.length ?? 0, 0);
             const preflight = evaluateCatchUpResumePreflight(metadata.catch_up_checkpoint, metadata);
             assert.equal(preflight.eligibility.eligible, false, JSON.stringify({
               eligibility: preflight.eligibility, pending: preflight.authority.pending_obligation?.source_range,
@@ -1697,8 +1725,9 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
           assert.deepEqual(saved.sessionMemories[0].source_message_indices, [3]);
           const savedId = saved.sessionMemories[0].id;
           reload();
-          assert.equal((await runSession('unit-finish')).status, 'complete');
-          assert.deepEqual(transmissions.slice(6), [[0, 0], [1, 1], [2, 2], [3, 3], [4, 4], [5, 5], [6, 11]]);
+          assert.equal((await runWithAutomaticRecovery()).value.status, 'complete');
+          assert.equal(automaticContinuations, 1);
+          assert.deepEqual(transmissions.slice(6), [[0, 0], [1, 1], [2, 2], [3, 3], [4, 4], [4, 4], [5, 5], [6, 11]]);
           assert.deepEqual(saved.sessionMemories.map((record) => record.id), [savedId]);
           const jsonRetry = saved.live_memory_health.provider_attempt_audit.recent_attempts.find((attempt) =>
             attempt.tier === 'session' && attempt.request_kind === 'structured_json_regeneration');

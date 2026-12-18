@@ -20,6 +20,18 @@ function pendingAggregate() {
   return aggregate;
 }
 
+test('saved finalization and Short-Term progress are not mistaken for a no-op Resume', () => {
+  const before = snapshotMemorizeResumeProgress({ checkpoint: { next_source_offset: 20 } });
+  const after = snapshotMemorizeResumeProgress({ checkpoint: { next_source_offset: 20, finalization: {
+    completed_phases: { scene_detection: { completed_at: 5 } },
+    shortterm_compaction_progress: { summary_end: 12 },
+  } } });
+  const result = deriveMemorizeResumeProgress(before, after);
+  assert.equal(result.progress, true);
+  assert.deepEqual(result.progress_reasons, ['finalization_phase_committed', 'shortterm_summary_boundary_advanced']);
+  assert.equal(deriveMemorizeResumeProgress(after, after).progress, false);
+});
+
 test('Resume reports an action only when a durable action receipt was added', () => {
   const aggregate = pendingAggregate();
   const before = snapshotMemorizeResumeProgress({ ledger: aggregate,

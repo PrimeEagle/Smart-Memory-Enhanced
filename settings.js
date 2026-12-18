@@ -141,7 +141,8 @@ import {
   registerMemorizeCleanup,
   trackMemorizeTransaction,
 } from './memorize-controller-runtime.js';
-import { createMemorizeRunEngine, bindMemorizeRunEngine } from './memorize-run-engine.js';
+import { createMemorizeRunEngine, selectAutomaticMemorizeContinuation } from './memorize-run-engine.js';
+import { createMemorizeOutcome } from './memorize-outcome.js';
 import { createMemorizeRecoveryScheduler } from './memorize-recovery-scheduler.js';
 import { runSessionActionController } from './session-action-controller.js';
 import { executeSessionTier } from './session-tier-runtime.js';
@@ -302,8 +303,8 @@ import {
 } from './shortterm-recovery-utils.js';
 
 const SME_BUILD_IDENTITY = Object.freeze({
-  extension_version: '0.9.118',
-  build_fingerprint: 'sme-v0.9.118-bounded-session-unit-recovery-r1',
+  extension_version: '0.9.119',
+  build_fingerprint: 'sme-v0.9.119-automatic-memorize-continuation-r1',
   recovery_schema_version: SHORTTERM_RECOVERY_SCHEMA_VERSION,
   loaded_module_schema_versions: Object.freeze({
     shortterm_recovery: SHORTTERM_RECOVERY_SCHEMA_VERSION,
@@ -1973,6 +1974,7 @@ function showError(operation, err) {
 export function bindSettingsUI(ctrl) {
   const s = extension_settings[MODULE_NAME];
   const autoResumeAttemptedRunIds = new Set();
+  let memorizeRunEngine = null;
   // This is narrower than extractionRunning/compactionRunning, which are also
   // used by real-time and manual tier operations. Outcome cards describe the
   // terminal state of Memorize Chat and must not show a saved pre-resume
@@ -2374,7 +2376,8 @@ export function bindSettingsUI(ctrl) {
         `[${MODULE_NAME}] Could not persist restored recovery eligibility:`, error));
     }
     const transactionLocked = Boolean(activeTransaction);
-    const running = Boolean(ctrl.extractionRunning || ctrl.compactionRunning || transactionLocked);
+    const running = Boolean(ctrl.extractionRunning || ctrl.compactionRunning || transactionLocked
+      || memorizeRunEngine?.active_invocation);
     const presentation = selectRecoveryPresentation({
       checkpoint, recovery: checkpointRecovery, manifest: checkpointRecovery.logical_run ?? {},
       resumeEligibility: checkpointRecovery.resume_preflight,
@@ -2389,12 +2392,12 @@ export function bindSettingsUI(ctrl) {
       window.setTimeout(() => {
         const current = getResumableCatchUpCheckpoint();
         if (pageRunScope() !== scope || current?.run_id !== checkpoint.run_id
-          || ctrl.extractionRunning || ctrl.compactionRunning
+          || ctrl.extractionRunning || ctrl.compactionRunning || memorizeRunEngine.active_invocation
           || !evaluateResumePreflight(current).eligibility.eligible) {
           autoResumeAttemptedRunIds.delete(checkpoint.run_id);
           return;
         }
-        $('#sme_catch_up').data('smeResumeRequested', true).trigger('click');
+        void startMemorizeRun('resume', checkpoint.run_id, true);
       }, 400);
     }
   };
@@ -2416,7 +2419,7 @@ export function bindSettingsUI(ctrl) {
    * @returns {boolean}
    */
   function isCatchUpRunning() {
-    if (ctrl.extractionRunning || ctrl.compactionRunning) {
+    if (ctrl.extractionRunning || ctrl.compactionRunning || memorizeRunEngine?.active_invocation) {
       toastr.warning(
         'Cannot do this while Memorize Chat is running. Cancel it first.',
         'Smart Memory Enhanced',
@@ -4966,27 +4969,40 @@ export function bindSettingsUI(ctrl) {
       return;
     }
     recordRuntimeEvidence('resume_handler_entered', { subsystem: 'memorize_chat_resume' });
-    $('#sme_catch_up').data('smeResumeRequested', true).trigger('click');
+    return startMemorizeRun('resume', getResumableCatchUpCheckpoint().run_id);
   });
 
-  const memorizeRunEngine = createMemorizeRunEngine({
+  memorizeRunEngine = createMemorizeRunEngine({
     withOwnership: (operation) => {
       const scope = pageRunScope();
       return withMemorizeChatOwnership(globalThis.navigator?.locks, scope,
         () => pageRunScope() === scope ? operation() : undefined);
     },
     onOwnershipBusy: () => {
-      $('#sme_catch_up').removeData('smeResumeRequested');
       toastr.warning('Memorize Chat is owned by another tab.', 'Smart Memory Enhanced');
     },
+    readContinuation: (attempt, outcome) => {
+      if (attempt.scope !== pageRunScope() || !attempt.scope) return null;
+      const context = getContext();
+      return selectAutomaticMemorizeContinuation({
+        metadata: context.chatMetadata?.[META_KEY], runId: outcome.value?.run_id,
+        busy: Boolean(startupRepair?.scope === attempt.scope || ctrl.extractionRunning
+          || ctrl.compactionRunning || getActiveCatchUpTransactionSnapshot()),
+        evaluateShortTerm: () => evaluateShortTermResumeEligibility(getResumableCatchUpCheckpoint(context), context),
+      });
+    },
+    onContinue: (attempt) => setStatusMessage(`Continuing Memorize Chat automatically — ${formatDiagnosticIdentifier(attempt.next_action, 'resuming saved work')}…`),
   });
-  bindMemorizeRunEngine($('#sme_catch_up'), memorizeRunEngine, async function () {
+  const startMemorizeRun = (mode, runId = null, automatic = false) => memorizeRunEngine.execute({
+    mode, run_id: runId, automatic, scope: pageRunScope(),
+  }, runMemorizeAttempt).finally(() => refreshCatchUpRecoveryUI());
+  $('#sme_catch_up').on('click', () => startMemorizeRun('initial'));
+  async function runMemorizeAttempt(invocation) {
     if (ctrl.extractionRunning || ctrl.compactionRunning) {
       toastr.warning('An extraction is already running.', 'Smart Memory Enhanced', { timeOut: 3000 });
       return;
     }
-    const resumeRequested = $(this).data('smeResumeRequested') === true;
-    $(this).removeData('smeResumeRequested');
+    const resumeRequested = invocation.mode === 'resume';
     if (startupRepair?.scope === pageRunScope()) return;
     const characterName = ctrl.getSelectedCharacterName();
     if (!characterName) {
@@ -5007,7 +5023,7 @@ export function bindSettingsUI(ctrl) {
     // final reconciliation must never rediscover this from serialized chat
     // metadata after a long run.
     const resumableCheckpoint = resumeRequested ? getResumableCatchUpCheckpoint(catchUpContext) : null;
-    if (resumeRequested && !resumableCheckpoint) {
+    if (resumeRequested && (!resumableCheckpoint || resumableCheckpoint.run_id !== invocation.run_id)) {
       toastr.warning('There is no compatible incomplete Memorize Chat run to resume.', 'Smart Memory Enhanced', { timeOut: 4000 });
       refreshCatchUpRecoveryUI();
       return;
@@ -5161,6 +5177,8 @@ export function bindSettingsUI(ctrl) {
     let resumeProgressBefore = null;
     let plannedResumeAction = null;
     let controllerFailureClassification = null;
+    let completionSaveFailed = false;
+    let automaticHandoff = null;
     runResult.transactionRecovery = staleTransactionRecovery.recovered ? staleTransactionRecovery : null;
     let currentChunkFailed = false;
     let finalTransaction = null;
@@ -5621,10 +5639,11 @@ export function bindSettingsUI(ctrl) {
       // ingestion paused. On resume, remove every premature finalization
       // marker so the definitive phases run only after complete tier coverage.
       invalidatePrematureFinalization(checkpoint);
-      const resumeWasManual = resumableCheckpoint?.status === 'awaiting_manual_resume';
+      const resumeWasManual = !invocation.automatic && resumableCheckpoint?.status === 'awaiting_manual_resume';
       const priorTerminalReason = resumableCheckpoint?.run_manifest?.terminal_reason_code ?? null;
       const resumeAttemptType = !resumableCheckpoint ? 'initial'
         : priorTerminalReason === 'manual_cancel' || isOperatorMemorizeStop(priorTerminalReason) ? 'resumed_after_manual_cancel'
+          : invocation.automatic && invocation.continuation_key ? 'resumed_after_automatic_recovery'
           : priorTerminalReason === 'finalization_phase_failed' ? 'resumed_after_phase_failure'
             : priorTerminalReason === 'unclassified_page_interruption' ? 'resumed_after_page_interruption'
               : resumableCheckpoint.status === 'in_progress' ? 'resumed_after_application_restart'
@@ -9982,6 +10001,7 @@ export function bindSettingsUI(ctrl) {
           stage: (report) => { catchUpContext.chatMetadata[META_KEY].catch_up_diagnostics = report; },
           commit: () => retryTransientMemoryOperation(() => commitRunTransaction(finalTransaction)),
           onCommitFailure: (err) => {
+            completionSaveFailed = true;
             recordCatchUpError('final persistence error', err, null, true);
             return { errors: catchUpErrorCount, persistence_failures: runResult.saveFailures,
               error_details: runResult.errors };
@@ -10001,19 +10021,22 @@ export function bindSettingsUI(ctrl) {
         const pausedMessage = ctrl.catchUpStopReason === 'tier_coverage_incomplete'
           ? 'Memorize Chat paused safely because one memory tier is incomplete. Resume retries only the pending tier work.'
           : ctrl.catchUpStopReason === 'recovery_request_budget_reached_with_pending_children'
-            ? 'Memorize Chat paused safely at a recovery-request budget boundary. Resume continues from the exact unattempted child with a fresh bounded budget.'
+            ? 'Memorize Chat reached a recovery boundary. The next safe action continues from the exact unattempted child.'
           : ctrl.catchUpStopReason === 'persistence_failure' || ctrl.catchUpStopReason === 'checkpoint_persistence_failure'
             ? 'Memorize Chat paused safely after a persistence failure. Resume continues from the last durable boundary.'
             : ctrl.catchUpStopReason === MEMORIZE_PAUSE_NOW
               ? 'Memorize Chat paused. Resume continues from the last safe checkpoint.'
               : ctrl.catchUpStopReason === MEMORIZE_STOP_AT_CHECKPOINT
                 ? 'Memorize Chat stopped at a safe checkpoint. Resume continues from there.'
-                : 'Catch-up cancelled. Partial results have been saved.';
+                : 'Memorize Chat stopped at a safe checkpoint. See recovery status for the next action.';
         setStatusMessage(pausedMessage);
-        toastr.warning(pausedMessage, 'Smart Memory Enhanced', {
-          timeOut: 5000,
-          positionClass: 'toast-bottom-right',
-        });
+        if (memorizeStop.intent || ctrl.catchUpStopReason === 'manual_cancel'
+          || latestExportDiagnostics?.run_status?.outcome_status === 'blocked') {
+          toastr.warning(pausedMessage, 'Smart Memory Enhanced', {
+            timeOut: 5000,
+            positionClass: 'toast-bottom-right',
+          });
+        }
       } else {
         const classified = latestExportDiagnostics?.run_status ?? deriveRunStatus(diagnostics);
         runResult.status = classified.lifecycle_status;
@@ -10152,8 +10175,10 @@ export function bindSettingsUI(ctrl) {
         captureMemorizePrimaryFailure(controllerRuntime, unresolvedLocalLifecycleError);
       }
       const priorExit = controllerRuntime.controller_exit;
-      const manual = ctrl.catchUpStopReason === 'manual_cancel' || isOperatorMemorizeStop(ctrl.catchUpStopReason);
-      const provisionalReason = manual ? ctrl.catchUpStopReason : controllerPrimaryError?.code
+      const intentionalStop = memorizeStop.intent ?? (ctrl.catchUpStopReason === 'manual_cancel'
+        || isOperatorMemorizeStop(ctrl.catchUpStopReason) ? ctrl.catchUpStopReason : null);
+      const manual = Boolean(intentionalStop);
+      const provisionalReason = manual ? intentionalStop : controllerPrimaryError?.code
         ?? unresolvedLocalLifecycleError?.sme_reason_code
         ?? unresolvedLocalLifecycleError?.code ?? ctrl.catchUpStopReason
         ?? priorExit?.reason_code ?? 'handler_exited';
@@ -10161,7 +10186,7 @@ export function bindSettingsUI(ctrl) {
         ?? (manual ? 'manually_cancelled'
           : unresolvedLocalLifecycleError ? 'downstream_validation_pending'
             : priorExit?.classification ?? null);
-      await finalizeMemorizeController({
+      const finalized = await finalizeMemorizeController({
         primary_error: controllerPrimaryError ?? unresolvedLocalLifecycleError,
         reason_code: provisionalReason,
         classification: provisionalClassification ?? undefined,
@@ -10203,8 +10228,8 @@ export function bindSettingsUI(ctrl) {
           }),
         record_exit: recordControllerExit,
         persist_diagnostics: terminalCheckpoint ? async ({ exit, authority }) => {
-          if (isOperatorMemorizeStop(ctrl.catchUpStopReason) && terminalCheckpoint.run_manifest) {
-            terminalCheckpoint.run_manifest.terminal_reason_code = ctrl.catchUpStopReason;
+          if (intentionalStop && terminalCheckpoint.run_manifest) {
+            terminalCheckpoint.run_manifest.terminal_reason_code = intentionalStop;
           }
           if (terminalMetadata?.catch_up_diagnostics) {
             terminalMetadata.catch_up_diagnostics.controller_heartbeat = terminalCheckpoint.controller_heartbeat;
@@ -10220,22 +10245,19 @@ export function bindSettingsUI(ctrl) {
         normalized_error_type: controllerRuntime.controller_exit?.normalized_exception_class ?? null,
         stack_fingerprint: controllerRuntime.controller_exit?.stack_fingerprint ?? null,
       });
-      // Completion must become observable before optional runtime cleanup.
-      // A cleanup helper can fail after a long successful run; it must never
-      // strand the UI on Cancel or leave the local idempotence guard locked.
-      ctrl.extractionRunning = false;
-      ctrl.compactionRunning = false;
-      catchUpUiRunning = false;
-      releasePausedProviderQueue?.();
-      releasePausedProviderQueue = null;
-      memorizeStop.reset();
-      ctrl.catchUpCancelled = false;
-      ctrl.catchUpStopReason = null;
+      // Keep the local extraction guard through the last persistence await.
+      // The run engine retains cross-tab ownership between controller attempts.
+      let cleanupFailed = false;
       await cleanupMemorizeRuntime(controllerRuntime, (warning, cleanupErr) => {
+        cleanupFailed = true;
         console.warn(`[Smart Memory Enhanced] Cleanup warning (${warning.resource_name}/${warning.classification}):`, cleanupErr);
       });
       const cleanupCheckpoint = catchUpContext.chatMetadata?.[META_KEY]?.catch_up_checkpoint;
+      const stopAtExit = memorizeStop.intent ?? intentionalStop;
       if (cleanupCheckpoint) {
+        if (stopAtExit && cleanupCheckpoint.run_manifest) {
+          cleanupCheckpoint.run_manifest.terminal_reason_code = stopAtExit;
+        }
         closeMemorizeControllerHeartbeat(cleanupCheckpoint, controllerRuntime,
           controllerRuntime.controller_exit);
         if (cleanupCheckpoint.transaction_lifecycle?.state === 'active') {
@@ -10250,16 +10272,29 @@ export function bindSettingsUI(ctrl) {
         try {
           await saveChatMetadata(catchUpContext);
         } catch (cleanupPersistenceError) {
+          cleanupFailed = true;
           console.warn('[Smart Memory Enhanced] Cleanup-diagnostics persistence warning:', cleanupPersistenceError);
         }
       }
+      ctrl.extractionRunning = false;
+      ctrl.compactionRunning = false;
+      catchUpUiRunning = false;
+      releasePausedProviderQueue?.();
+      releasePausedProviderQueue = null;
+      memorizeStop.reset();
+      ctrl.catchUpCancelled = false;
+      ctrl.catchUpStopReason = null;
+      const exitError = controllerPrimaryError ?? unresolvedLocalLifecycleError;
+      if (!stopAtExit && !completionSaveFailed && !cleanupFailed && !finalized.secondary_failures.length
+        && (!exitError || exitError.sme_origin === 'provider_transport'
+          || (exitError.sme_operational_pause === true && exitError.sme_recovery_blocked !== true))
+        && cleanupCheckpoint?.run_id === catchUpRunId) {
+        automaticHandoff = createMemorizeOutcome({ kind: 'paused', resumable: true,
+          reason_code: finalized.exit.reason_code, value: { run_id: catchUpRunId } });
+      }
     }
-  }, function () {
-    return {
-      mode: $(this).data('smeResumeRequested') === true ? 'resume' : 'initial',
-      invocation_id: `memorize-ui-${Date.now()}`,
-    };
-  });
+    return automaticHandoff ?? undefined;
+  }
 
   $('#sme_cancel_catch_up').on('click', function () {
     if (!catchUpUiRunning || !memorizeStop.request(MEMORIZE_PAUSE_NOW)) return;
