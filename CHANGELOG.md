@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.122] - 2026-12-27
+
+- Restored bounded retries for transient SillyTavern 1.20 chat integrity conflicts on both native saves and Memorize Chat checkpoints, including compressed requests.
+- Retries keep the original payload and the save queue in order. They stop when the chat changes or the request expires. Persistent conflicts still reach SillyTavern's warning; the extension never forces an overwrite.
+- Added integration tests for retry limits, queue ordering, chat changes and checkpoint rollback.
+
 ## [0.9.121] - 2026-12-27
 
 - Memorize Chat combines preparation updates with the next required checkpoint. The Long-Term integration test now reaches provider dispatch with three durable writes instead of eight. Registration, dispatch, response retention and verified writes retain their recovery safeguards.

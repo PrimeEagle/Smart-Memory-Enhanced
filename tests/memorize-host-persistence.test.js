@@ -400,6 +400,90 @@ test('live diagnostics separate provider queue time and local processing without
   }
 });
 
+test('ST integrity retries preserve the exact payload, keep the queue occupied and return persistent conflicts to ST', async (t) => {
+  const state = globalThis.smeHost120 = { chatId: 'chat', epoch: 0 };
+  const tick = async (ms) => {
+    await new Promise((resolve) => setImmediate(resolve));
+    t.mock.timers.tick(ms);
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const group = '/api/chats/group/save';
+  const single = '/api/chats/save';
+  const compressed = { method: 'POST', body: new Uint8Array([31, 139, 8]), headers: { 'Content-Encoding': 'gzip' } };
+  const plain = { method: 'POST', body: JSON.stringify({ force: false, chat: [] }) };
+  const conflict = () => Response.json({ error: 'integrity' }, { status: 400 });
+  const sent = [];
+  try {
+    state.fetch = async (url, request) => {
+      sent.push(request);
+      return sent.length === 1 ? conflict() : Response.json({ ok: true });
+    };
+    const first = testWindow.fetch(group, compressed);
+    const next = testWindow.fetch(single, plain);
+    await tick(999);
+    assert.deepEqual(sent, [compressed]);
+    await tick(1);
+    assert.equal((await first).ok, true);
+    assert.equal((await next).ok, true);
+    assert.deepEqual(sent, [compressed, compressed, plain]);
+    assert.equal(sent[0], sent[1]);
+
+    sent.length = 0;
+    state.fetch = async (_, request) => { sent.push(request); return conflict(); };
+    const persistent = testWindow.fetch(single, plain);
+    for (const delay of [1000, 2000, 3000]) await tick(delay);
+    const final = await persistent;
+    assert.equal(final.status, 400);
+    assert.deepEqual(await final.json(), { error: 'integrity' });
+    assert.deepEqual(sent, [plain, plain, plain, plain]);
+
+    sent.length = 0;
+    const changed = testWindow.fetch(group, compressed);
+    await tick(1);
+    state.epoch++;
+    await tick(1000);
+    assert.equal((await changed).status, 400);
+    assert.equal(sent.length, 1);
+    state.fetch = async () => Response.json({ error: 'other' }, { status: 400 });
+    assert.deepEqual(await (await testWindow.fetch(single, plain)).json(), { error: 'other' });
+  } finally { delete globalThis.smeHost120; }
+});
+
+test('an extension checkpoint shares the same four-attempt limit and rolls back on persistent integrity failure', async (t) => {
+  const state = globalThis.smeHost120 = { chatId: 'chat', epoch: 0 };
+  const originalFetch = globalThis.fetch;
+  globalThis.window = testWindow;
+  globalThis.fetch = testWindow.fetch;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const context = { chatId: 'chat', characterId: 0, chat: [], chatMetadata: { [META_KEY]: { offset: 0 } } };
+  const tx = host120.beginCatchUpTransaction(context, { logical_run_id: 'integrity-retry' });
+  const requests = [];
+  state.fetch = async (_, request) => {
+    requests.push(request);
+    return Response.json({ error: 'integrity' }, { status: 400 });
+  };
+  try {
+    context.chatMetadata[META_KEY].offset = 10;
+    await host120.saveChatMetadata(context);
+    const failure = assert.rejects(host120.commitCatchUpTransaction(tx), { code: 'SME_CHAT_SAVE_HTTP_ERROR' });
+    for (const ms of [1000, 2000, 3000]) {
+      await new Promise((resolve) => setImmediate(resolve));
+      t.mock.timers.tick(ms);
+    }
+    await failure;
+    assert.equal(requests.length, 4);
+    assert.ok(requests.every((item) => item === requests[0]));
+    assert.equal(context.chatMetadata[META_KEY].offset, 0);
+    assert.equal(getMemorizeTiming('integrity-retry').totals.chat_save_retry_wait.count, 3);
+  } finally {
+    host120.rollbackCatchUpTransaction(tx);
+    globalThis.fetch = originalFetch;
+    delete globalThis.window;
+    delete globalThis.smeHost120;
+  }
+});
+
 test('a host save holds the writer slot and a queued checkpoint rechecks chat identity before sending', async () => {
   const originalFetch = globalThis.fetch;
   const state = globalThis.smeHost120 = { chatId: 'chat', epoch: 0 };

@@ -207,6 +207,21 @@ const SAVE_ATTEMPTS = 4;
 const SAVE_DEADLINE_MS = 120_000;
 const checkpointRequests = new WeakMap();
 
+// A 400 "integrity" also means the file changed while ST was reading its
+// header. Retry the identical payload, never force a write or replace the
+// integrity token. Keep the final response readable by ST's own warning UI.
+async function sendWithIntegrityRetry(send, canRetry) {
+  for (let attempt = 1; ; attempt++) {
+    const response = await send();
+    if (response.status !== 400 || attempt >= SAVE_ATTEMPTS || !canRetry()) return response;
+    let reason;
+    try { reason = (await response.clone().json())?.error; } catch { return response; }
+    if (reason !== 'integrity') return response;
+    await timeOperation('chat_save_retry_wait', () => delay(1000 * attempt));
+    if (!canRetry()) return response;
+  }
+}
+
 /**
  * SillyTavern rejects a chat save if the file changes while it is being checked, and its own
  * saves do not wait for ours. Make every chat save from this page take its turn.
@@ -221,13 +236,23 @@ function queueChatSaves() {
     if (!/\/api\/chats\/(group\/)?save$/.test(url)) return send(input, init);
     const before = previous;
     const check = checkpointRequests.get(init);
-    const stopWait = startTiming('chat_save_queue_wait');
+    const changed = hostScript.watchChatLoads?.();
+    const chatId = hostScript.getCurrentChatId?.();
+    // Native 1.20 saves can be JSON strings or gzip-compressed Uint8Arrays.
+    // Don't replay a consumed Request body, a stream, or an aborted request.
+    const replayable = typeof init?.body === 'string' || ArrayBuffer.isView(init?.body);
     let expired = false;
+    const canRetry = () => replayable && !expired && !init?.signal?.aborted
+      && !hostScript.isChatLoading && !hostScript.chatLoadFailed && !changed?.()
+      && hostScript.getCurrentChatId?.() === chatId;
+    const stopWait = startTiming('chat_save_queue_wait');
     const turn = before.then(() => {
       stopWait();
       if (expired) return; // Never send a queued snapshot after the caller timed out.
-      check?.();
-      return timeOperation(check ? 'chat_save_http' : 'host_chat_save_http', () => send(input, init));
+      return sendWithIntegrityRetry(() => {
+        check?.();
+        return timeOperation(check ? 'chat_save_http' : 'host_chat_save_http', () => send(input, init));
+      }, canRetry);
     });
     // Do not release the physical writer early: a late response can overwrite
     // a newer checkpoint. Never swallow the original error for the caller.
@@ -294,29 +319,26 @@ async function saveChatDirect(transaction) {
     request = await timeOperation('chat_save_compression', () => compressRequest(request));
   }
   checkpointRequests.set(request, check);
-  for (let attempt = 1; ; attempt++) {
-    check();
-    const response = await fetch(url, request);
-    check();
-    if (response.ok) {
-      if (hostScript.watchChatLoads && (await response.json())?.ok !== true) {
-        throw Object.assign(new Error('SillyTavern did not acknowledge the chat save.'), {
-          code: 'SME_CHAT_SAVE_NOT_ACKNOWLEDGED', sme_origin: 'persistence',
-        });
-      }
-      check();
-      return;
+  check();
+  // A non-browser host has no page-wide save queue.
+  const response = typeof window === 'undefined'
+    ? await sendWithIntegrityRetry(() => { check(); return fetch(url, request); }, () => true)
+    : await fetch(url, request);
+  check();
+  if (response.ok) {
+    if (hostScript.watchChatLoads && (await response.json())?.ok !== true) {
+      throw Object.assign(new Error('SillyTavern did not acknowledge the chat save.'), {
+        code: 'SME_CHAT_SAVE_NOT_ACKNOWLEDGED', sme_origin: 'persistence',
+      });
     }
-    let reason = null;
-    try { reason = (await response.json())?.error ?? null; } catch { /* no JSON body */ }
-    if (response.status === 400 && reason === 'integrity' && attempt < SAVE_ATTEMPTS) {
-      await timeOperation('chat_save_retry_wait', () => delay(1000 * attempt));
-      continue;
-    }
-    const error = makeSaveError(response, group ? 'Group chat save' : 'Chat save');
-    if (reason === 'integrity') error.message += ' (integrity)';
-    throw error;
+    check();
+    return;
   }
+  let reason = null;
+  try { reason = (await response.json())?.error ?? null; } catch { /* no JSON body */ }
+  const error = makeSaveError(response, group ? 'Group chat save' : 'Chat save');
+  if (reason === 'integrity') error.message += ' (integrity)';
+  throw error;
 }
 
 async function persistChat(transaction) {
