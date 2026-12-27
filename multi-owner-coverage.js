@@ -10,7 +10,7 @@ const freeze = (value) => {
 /** Pure structural coverage for one multi-owner Long-Term obligation. */
 export function projectMultiOwnerCoverage({ required_owners: requiredOwners = [],
   partitions = {}, no_update_owners: noUpdateOwners = [], rejected = [],
-  owner_results: ownerResults = null, prior = null } = {}) {
+  ownership_disputes: disputes = [], owner_results: ownerResults = null, prior = null } = {}) {
   const required = unique(prior?.required_owners?.length
     ? prior.required_owners : requiredOwners);
   const requiredByKey = new Map(required.map((owner) => [owner.toLocaleLowerCase(), owner]));
@@ -44,6 +44,12 @@ export function projectMultiOwnerCoverage({ required_owners: requiredOwners = []
     owners_with_accepted_records: accepted,
     owners_with_explicit_no_update: explicitNoUpdate,
     owners_with_rejected_output: rejectedOwners,
+    ownership_disputes: [...(prior?.ownership_disputes ?? []), ...disputes]
+      .filter((item) => item.owners.every((owner) => requiringRecovery.includes(owner)))
+      .map(({ owners, source_index }) => ({ owners: [...owners], source_index }))
+      .filter((item, index, all) => all.findIndex((other) => other.source_index === item.source_index
+        && other.owners.length === item.owners.length
+        && item.owners.every((owner) => other.owners.includes(owner))) === index),
     missing_owners: missing,
     owners_durably_persisted: required.filter((owner) => persisted.includes(owner)),
     owners_requiring_recovery: requiringRecovery,

@@ -48,7 +48,7 @@ import { generateMemoryExtract, getMemoryProviderCapabilities, getMemoryRequestB
 import { applyPromptOverride, PROMPT_TASKS } from './prompt-config.js';
 import { getContext, extension_settings } from '../../../extensions.js';
 import { saveChatMetadata } from './catchup-transaction.js';
-import { annotatePreTransmissionFailure, describeProviderTransportFailure } from './provider-dispatch-boundary.js';
+import { annotatePreTransmissionFailure, classifyProviderTransportFailure } from './provider-dispatch-boundary.js';
 import { cloneSerializableDomain } from './serializable-domain.js';
 import { assertCurrentMemoryRecord } from './memory-store-schema.js';
 import { assignCandidateIdentity, candidateIdentityOf } from './candidate-identity.js';
@@ -1129,7 +1129,7 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
         healthFinish({ terminal_health: 'completed_repartitioned', persistence: 'saved' });
         return added;
       }
-      const transportFailure = describeProviderTransportFailure(err);
+      const transportFailure = classifyProviderTransportFailure(err);
       err.sme_origin ??= 'provider_transport';
       err.sme_request_diagnostics ??= {};
       err.sme_request_diagnostics.transport_started = true;
@@ -1336,7 +1336,7 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
             });
             else await emitLifecycleEvent('provider_transport_failed', {
               provider_attempt_id: attempt.attempt_id,
-              exact_reason_code: attempt.failure_classification
+              exact_reason_code: detail.transport_failure?.code ?? attempt.failure_classification
                 ?? 'provider_transport_failure',
               next_eligible_action: 'dispatch_provider_request',
             });

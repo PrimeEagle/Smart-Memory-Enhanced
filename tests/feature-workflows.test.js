@@ -10,7 +10,8 @@ test('provider failures: transient server and network failures are retried, whil
   assert.match(transient, /status === 429 \|\| status === 502 \|\| status === 503 \|\| status === 504/);
   assert.doesNotMatch(transient, /status === 400/);
   assert.match(source, /function providerErrorChain/);
-  assert.match(source, /function providerErrorStatus/);
+  assert.match(source, /providerTransportStatus as providerErrorStatus/);
+  assert.match(transient, /providerRequiresIntervention/);
   assert.match(source, /api request failed/);
   assert.match(source, /Caused by:/);
   assert.match(source, /attempt >= maxRetries/);

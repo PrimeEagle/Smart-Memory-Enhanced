@@ -1,6 +1,7 @@
 /** Bounded, content-free accounting for actual Long-Term/Session provider calls. */
 import { analyzeMalformedResponse, classifyTaggedResponseFailure } from './malformed-output-recovery.js';
 import { deriveRecoveryStageEligibility, RECOVERY_IMPLEMENTATION_VERSION } from './recovery-stage-eligibility.js';
+import { providerRequiresIntervention } from './provider-dispatch-boundary.js';
 import { acknowledgeProviderCompletionLedger, findCurrentRunProviderCompletion, recordProviderCompletion } from './provider-completion-journal.js';
 
 /** Publish audit and journal evidence inside the same transaction as the kernel receipt. */
@@ -14,7 +15,7 @@ export function settleProviderTransportFailure(metadata, command, receipt) {
   }
   const entry = acknowledgeProviderCompletionLedger(metadata, command, receipt);
   finishProviderAttempt(metadata, attempt, { terminal_outcome: 'provider_failure',
-    recoverable: true, failure_classification: command.reason_code });
+    recoverable: receipt.resulting_state !== 'blocked', failure_classification: command.reason_code });
   metadata.provider_completion_journal.entries[command.attempt_id].transport_failure = command.transport_failure ?? null;
   return entry.ledger_transition;
 }
@@ -590,7 +591,7 @@ export function finishProviderAttempt(metadata, event, patch = {}) {
   transitionProviderAttemptState(event, terminalState, patch);
   event.malformed_reason = patch.malformed_reason ?? null;
   event.notice_reason = patch.notice_reason ?? null;
-  event.failure_classification = patch.failure_classification ?? null;
+  event.failure_classification = patch.transport_failure?.code ?? patch.failure_classification ?? null;
   event.provider_reported_prompt_tokens = patch.provider_reported_prompt_tokens ?? null;
   event.provider_reported_context_tokens = patch.provider_reported_context_tokens ?? null;
   event.local_preflight_underestimated_provider_prompt_total = Number.isFinite(Number(event.provider_reported_prompt_tokens))
@@ -600,7 +601,8 @@ export function finishProviderAttempt(metadata, event, patch = {}) {
     && event.runtime_context_lookup_status === 'hit';
   if (event.local_preflight_underestimated_provider_prompt_total === true) audit.local_preflight_underestimate_count++;
   if (event.overflow_despite_valid_learned_limit === true) audit.overflow_despite_valid_learned_limit_count++;
-  event.recoverable = patch.recoverable ?? null;
+  event.recoverable = event.terminal_outcome === 'provider_failure'
+    && providerRequiresIntervention(event.failure_classification) ? false : patch.recoverable ?? null;
   event.recovery_stage = patch.recovery_stage ?? event.recovery_stage ?? null;
   event.changed_recovery_dimensions = patch.changed_recovery_dimensions ?? event.changed_recovery_dimensions ?? [];
   event.response_shape = patch.response_shape ?? (patch.response_text !== undefined
@@ -1844,7 +1846,10 @@ export function summarizeProviderAttemptAudit(metadata) {
       const recoveryWindow = item.recovery_windows?.[sourceFingerprint] ?? null;
       const implementationVersionChanged = Number(recoveryWindow?.recovery_implementation_version ?? 1)
         < RECOVERY_IMPLEMENTATION_VERSION;
-      const eligibility = deriveRecoveryStageEligibility({
+      const refusal = item.provider_failure_lineage?.at(-1)?.failure_classification;
+      const eligibility = item.terminal_outcome === 'provider_failure' && providerRequiresIntervention(refusal)
+        ? { blocked: true, reason_code: refusal, eligible_action: null }
+        : deriveRecoveryStageEligibility({
         attempted_stages: recoveryWindow?.recovery_stages_attempted ?? [],
         exhausted_stages: recoveryWindow?.exhausted_stages ?? [],
         durable_partial_record_count: (recoveryWindow?.durably_persisted_record_ids ?? []).length,

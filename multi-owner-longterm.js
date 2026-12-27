@@ -12,7 +12,7 @@ const freeze = (value) => {
 export function buildMultiOwnerLongtermPrompt(basePrompt, allowedOwners = []) {
   const owners = [...new Set(allowedOwners.map((owner) => String(owner ?? '').trim()).filter(Boolean))];
   return `${basePrompt}\n\nALLOWED OWNERS (use exactly one per record):\n${owners
-    .map((owner) => `- ${JSON.stringify(owner)}`).join('\n')}\n\nNever assign one record to multiple owners. Each content field must contain one self-contained detail of ${LONGTERM_CANDIDATE_MIN_LENGTH}–${LONGTERM_CANDIDATE_MAX_LENGTH} characters.`;
+    .map((owner) => `- ${JSON.stringify(owner)}`).join('\n')}\n\nNever assign one record to multiple owners. Identify the subject of each claim from the cited sources, not merely the speaker. For a shared event, use distinct owner-specific facts only when independently supported. Each content field must contain one self-contained detail of ${LONGTERM_CANDIDATE_MIN_LENGTH}–${LONGTERM_CANDIDATE_MAX_LENGTH} characters.`;
 }
 
 function parsedObject(response) {
@@ -56,13 +56,27 @@ export function partitionMultiOwnerLongtermResponse(response, {
   }
   const fingerprints = new Map();
   for (const record of accepted) {
-    const key = JSON.stringify([normalize(record.type), normalize(record.content),
-      [...record.source_indices].sort((a, b) => a - b)]);
+    // Changing the category or adding a citation cannot resolve a shared claim.
+    const key = normalize(record.content);
     fingerprints.set(key, [...(fingerprints.get(key) ?? []), record]);
   }
-  const crossOwnerDuplicates = new Set([...fingerprints.values()]
-    .filter((records) => new Set(records.map((record) => normalize(record.owner))).size > 1)
-    .flatMap((records) => records.map((record) => record._record_index)));
+  const crossOwnerDuplicates = new Set();
+  const disputes = [];
+  for (const records of fingerprints.values()) {
+    const bySource = new Map();
+    for (const record of records) {
+      for (const index of record.source_indices) {
+        if (!bySource.has(index)) bySource.set(index, []);
+        bySource.get(index).push(record);
+      }
+    }
+    for (const [index, candidates] of bySource) {
+      const contenders = [...new Set(candidates.map((record) => record.owner))];
+      if (contenders.length < 2) continue;
+      disputes.push({ owners: contenders, source_index: index });
+      for (const record of candidates) crossOwnerDuplicates.add(record._record_index);
+    }
+  }
   const partitions = Object.fromEntries(owners.map((owner) => [owner, []]));
   for (const record of accepted) {
     if (crossOwnerDuplicates.has(record._record_index)) {
@@ -84,7 +98,7 @@ export function partitionMultiOwnerLongtermResponse(response, {
   const acceptedCount = Object.values(partitions).reduce((sum, records) => sum + records.length, 0);
   return freeze({
     status: rejected.length ? acceptedCount ? 'partial' : 'rejected' : 'accepted',
-    partitions, no_update_owners: explicitNoUpdate, rejected,
+    partitions, no_update_owners: explicitNoUpdate, rejected, ownership_disputes: disputes,
     targeted_recovery_owners: coverage.owners_requiring_recovery,
     accepted_record_count: acceptedCount,
   });

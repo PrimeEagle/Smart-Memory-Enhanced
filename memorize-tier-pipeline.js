@@ -15,7 +15,7 @@ const EXPECTED_EVENT_STATES = Object.freeze({
   provider_attempt_registered: ['provider_registered'],
   provider_attempt_started: ['provider_running'],
   provider_response_received: ['provider_response_received'],
-  provider_transport_failed: ['pending_recovery'],
+  provider_transport_failed: ['pending_recovery', 'blocked'],
   parser_accepted: ['parser_accepted'],
   parser_partially_accepted: ['parser_partial'],
   parser_rejected: ['parser_rejected'],

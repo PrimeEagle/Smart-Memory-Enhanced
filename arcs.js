@@ -55,6 +55,7 @@ import {
   saveSettingsDebounced,
 } from '../../../../script.js';
 import { generateMemoryExtract, getMemoryInputBudget, retryTransientMemoryOperation } from './generate.js';
+import { describeProviderTransportFailure, providerRequiresIntervention } from './provider-dispatch-boundary.js';
 import { applyPromptOverride, PROMPT_TASKS } from './prompt-config.js';
 import { getContext, extension_settings } from '../../../extensions.js';
 import { saveChatMetadata } from './catchup-transaction.js';
@@ -1534,11 +1535,12 @@ export async function extractArcs(messages, characterName = null, abortCheck = n
     return dedupedAdd.length;
   } catch (err) {
     if (arcExtraction) {
-      const status = Number(err?.sme_request_diagnostics?.http_status ?? err?.status);
+      const failure = describeProviderTransportFailure(err);
+      const status = failure.http_status;
       arcExtraction.provider_error = (arcExtraction.provider_error ?? 0) + 1;
       arcExtraction.http_status = Number.isFinite(status) ? status : null;
       arcExtraction.error_class = status === 400 ? 'bad_request' : 'provider_error';
-      arcExtraction.non_retryable = status === 400;
+      arcExtraction.non_retryable = providerRequiresIntervention(failure.code);
       arcExtraction.provider_response = String(err?.sme_request_diagnostics?.response_body ?? err?.message ?? '').replace(/\s+/g, ' ').slice(0, 300) || null;
       if (status === 400) arcExtraction.malformed_request = (arcExtraction.malformed_request ?? 0) + 1;
       arcExtraction.terminal_outcome = status === 400 ? 'malformed_request' : 'provider_error';

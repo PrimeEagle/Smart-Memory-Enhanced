@@ -1,3 +1,4 @@
+import { providerFailureState } from './provider-dispatch-boundary.js';
 import {
   applyMemorizeLifecycleEvent,
   ensureMemorizeObligationLedger,
@@ -290,7 +291,7 @@ export function applyProviderCompletion(aggregateValue, command, now = Date.now(
       reason_code: command.reason_code ?? 'provider_transport_failure',
       next_action: command.next_action ?? 'dispatch_provider_request',
       event_id: `${commandId}:transport`, at: now,
-    }, 'pending_recovery');
+    }, providerFailureState(command.reason_code));
   } else {
     applyRequiredEvent(aggregate, identity, {
       type: 'provider_response_received', provider_attempt_id: attemptId,
@@ -497,7 +498,7 @@ export function projectMemorizeKernelStatus(aggregateValue, input = {}) {
       : executable ? 'resumable' : 'incomplete_non_executable',
     severity: internalViolations.length ? 'error' : durableBlocker ? 'error'
       : complete ? 'success' : 'warning',
-    exact_pending_obligation: pending ?? durableBlocker ?? null,
+    exact_pending_obligation: durableBlocker ?? pending ?? null,
     exact_blocker: durableBlocker?.exact_reason_code
       ?? (!complete && !executable ? capsuleAssessment?.reason_code
         ?? 'no_executable_canonical_action' : null),

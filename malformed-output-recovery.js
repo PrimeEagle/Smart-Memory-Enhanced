@@ -2,7 +2,7 @@
 import { analyzeBracketModifiers, analyzeTaggedMemoryOutput, getTaggedMemoryGrammar } from './parsers.js';
 import { deriveRecoveryStageEligibility, RECOVERY_IMPLEMENTATION_VERSION, RECOVERY_STAGE_ORDER } from './recovery-stage-eligibility.js';
 import { classifyOwnerApplicability } from './owner-applicability.js';
-import { describeProviderTransportFailure } from './provider-dispatch-boundary.js';
+import { classifyProviderTransportFailure } from './provider-dispatch-boundary.js';
 import { structuredCitationContract, validateStructuredCitations } from './structured-memory-citations.js';
 import { MEMORY_REQUEST_PAUSED } from './memorize-stop-control.js';
 import { isMalformedPartitionReason, MAXIMUM_MALFORMED_SPLIT_DEPTH,
@@ -865,6 +865,16 @@ export async function recoverMalformedTaggedOutput({
   unresolvedFragments = [], onAttemptRegistered = null, onAttemptSettled = null, sourceMessageCount,
 } = {}) {
   let pendingAttemptSettlement = Promise.resolve();
+  let refusal = null;
+  const settleBeforeContinuing = async () => {
+    await pendingAttemptSettlement;
+    if (refusal) throw refusal;
+  };
+  const describeProviderTransportFailure = (error) => {
+    const failure = classifyProviderTransportFailure(error);
+    if (error?.sme_recovery_blocked) refusal = error;
+    return failure;
+  };
   const finishAttempt = (attempt, patch = {}) => {
     const finished = finishPhysicalAttempt(attempt, patch) ?? attempt;
     if (!attempt?._already_finished && typeof onAttemptSettled === 'function'
@@ -876,11 +886,11 @@ export async function recoverMalformedTaggedOutput({
     return finished;
   };
   const registerAttempt = async (attempt, details) => {
-    await pendingAttemptSettlement;
+    await settleBeforeContinuing();
     return onAttemptRegistered?.(attempt, details);
   };
   const beginSettledAttempt = async (...args) => {
-    await pendingAttemptSettlement;
+    await settleBeforeContinuing();
     return beginAttempt(...args);
   };
   // Recovery state is an explicit canonical input. Bounded attempt-audit
@@ -1063,7 +1073,7 @@ export async function recoverMalformedTaggedOutput({
     splitConsidered = true;
     // Settle the reply that motivated the split before publishing children.
     // Resume must never see an active parent transmission and a child frontier.
-    await pendingAttemptSettlement;
+    await settleBeforeContinuing();
     const splitResult = await splitWindow({
       budget, nextDepth: splitDepth + 1, reason: lastReason,
       parentAttemptId: lastFailedAttempt?.attempt_id ?? originalAttempt?.attempt_id ?? null,
@@ -1392,7 +1402,7 @@ export async function recoverMalformedTaggedOutput({
   const completedUnitKeys = stagedCompletedUnitKeys;
   const unresolvedUnits = (sourceUnits ?? []).filter((unit) => !completedUnitKeys.has(String(unit.unit_key)));
   if ((sourceUnits ?? []).length > 0 && unresolvedUnits.length === 0) {
-    await pendingAttemptSettlement;
+    await settleBeforeContinuing();
     return { records: acceptedPartialRecords, explicit_none: acceptedPartialRecords.length === 0,
       stage: 'single_source_unit_regeneration', budget, original_reason: originalReason,
       logical_obligation_id: originalAttempt?.logical_obligation_id ?? null,
@@ -1731,7 +1741,7 @@ export async function recoverMalformedTaggedOutput({
     }
     if (completedUnitKeys.size === (sourceUnits ?? []).length) {
       markMalformedRecoverySuccess(budget, 'single_source_unit_regeneration');
-      await pendingAttemptSettlement;
+      await settleBeforeContinuing();
       return { records: acceptedPartialRecords, explicit_none: acceptedPartialRecords.length === 0,
         stage: 'single_source_unit_regeneration', budget, original_reason: originalReason,
         logical_obligation_id: originalAttempt?.logical_obligation_id ?? null,
@@ -1759,7 +1769,7 @@ export async function recoverMalformedTaggedOutput({
   terminal.sme_unit_outcomes = unitOutcomes;
   if (acceptedPartialRecords.length || completedUnitKeys.size > 0) {
     terminal.sme_accepted_partial_records = acceptedPartialRecords;
-    await pendingAttemptSettlement;
+    await settleBeforeContinuing();
     return { records: acceptedPartialRecords, stage: 'partial_records_preserved_pending', budget,
       original_reason: originalReason, partial_unresolved: true, terminal_error: terminal,
       logical_obligation_id: lastFailedAttempt?.logical_obligation_id ?? originalAttempt?.logical_obligation_id ?? null,
@@ -1769,6 +1779,6 @@ export async function recoverMalformedTaggedOutput({
       validated_no_update_source_units: [...noUpdateUnitKeys],
       blocked_source_units: [...blockedUnitKeys], unit_outcomes: unitOutcomes };
   }
-  await pendingAttemptSettlement;
+  await settleBeforeContinuing();
   throw terminal;
 }

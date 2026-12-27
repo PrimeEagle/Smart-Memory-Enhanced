@@ -51,6 +51,7 @@ import {
   resolveEffectiveContextLimit,
 } from './extraction-window-utils.js';
 import { classifyOpenAiResponseEnvelope } from './provider-response-utils.js';
+import { providerTransportStatus as providerErrorStatus, providerRequiresIntervention } from './provider-dispatch-boundary.js';
 import { cloneSerializableDomain } from './serializable-domain.js';
 import { createMemoryRequestQueue, MEMORY_REQUEST_PAUSED } from './memorize-stop-control.js';
 import {
@@ -137,14 +138,6 @@ function providerErrorChain(err) {
   return chain;
 }
 
-function providerErrorStatus(err) {
-  for (const item of providerErrorChain(err)) {
-    const status = Number(item?.status ?? item?.response?.status);
-    if (Number.isFinite(status) && status >= 100) return status;
-  }
-  return null;
-}
-
 function providerErrorText(err) {
   return providerErrorChain(err)
     .map((item) => `${item?.name ?? ''} ${item?.message ?? ''} ${item?.body ?? item?.response?.data ?? ''}`)
@@ -152,7 +145,7 @@ function providerErrorText(err) {
     .toLowerCase();
 }
 
-async function providerHttpError(response, label) {
+async function providerHttpError(response, label, endpointCategory = null) {
   let data = null;
   try {
     const text = await response.text();
@@ -160,6 +153,7 @@ async function providerHttpError(response, label) {
   } catch { /* status and headers remain sufficient for non-JSON failures */ }
   const error = new Error(`${label} responded with ${response.status}`);
   error.status = response.status;
+  error.sme_request_diagnostics = { http_status: response.status, endpoint_category: endpointCategory };
   error.retryAfter = response.headers.get('Retry-After');
   error.response = { status: response.status, data };
   error.data = data;
@@ -168,6 +162,7 @@ async function providerHttpError(response, label) {
 
 function isTransientProviderError(err) {
   const status = providerErrorStatus(err);
+  if (providerRequiresIntervention(`provider_http_${status}`)) return false;
   if (status === 429 || status === 502 || status === 503 || status === 504) return true;
   const text = providerErrorText(err);
   // Connection Manager often wraps an underlying fetch failure as the generic
@@ -900,6 +895,7 @@ async function generateOpenAICompat(
     try {
       let response;
       let responseStreams = stream;
+      let endpointCategory = 'sillytavern-proxy';
       if (useTrustedDirectEndpoint) {
         // Direct fetch for local servers - no CORS issue on private network addresses.
         const headers = { 'Content-Type': 'application/json' };
@@ -918,6 +914,7 @@ async function generateOpenAICompat(
             }),
             signal: thisController.signal,
           });
+          endpointCategory = stream ? 'direct-stream' : 'direct-nonstream';
         } catch (directError) {
           if (isLocalUrl(baseUrl) || directError?.name === 'AbortError') throw directError;
           console.warn(`[${MODULE_NAME}] Direct streaming endpoint unavailable; falling back to SillyTavern proxy.`, directError);
@@ -998,7 +995,7 @@ async function generateOpenAICompat(
           });
           const fallbackResponse = fallback.response;
           if (!fallbackResponse.ok) {
-            throw await providerHttpError(fallbackResponse, 'OpenAI Compatible proxy fallback');
+            throw await providerHttpError(fallbackResponse, 'OpenAI Compatible proxy fallback', 'sillytavern-proxy-fallback');
           }
           const fallbackBody = await fallbackResponse.text();
           let fallbackData = null;
@@ -1059,7 +1056,7 @@ async function generateOpenAICompat(
         return output;
       }
 
-      throw await providerHttpError(response, 'OpenAI Compatible API');
+      throw await providerHttpError(response, 'OpenAI Compatible API', endpointCategory);
     } catch (err) {
       if (err.name === 'AbortError') {
         onRequestDiagnostic?.({ provider: 'openai_compatible', model_name: model || null,

@@ -9,13 +9,18 @@ import { cloneSerializableDomain } from './serializable-domain.js';
 export const MEMORIZE_AUTHORITY_MODEL_VERSION = 1;
 const TIERS = Object.freeze(['longterm', 'session']);
 
+export function getSourceDispatchBlocker(ledger) {
+  return Object.values(ledger?.obligations ?? {}).find((item) => item.current_state === 'blocked');
+}
+
 /** A completed sibling must not be dispatched again after a reload. */
 export function selectMemorizeSourceTierWork(ledger, range, enabledTiers) {
+  const blocked = getSourceDispatchBlocker(ledger);
   return Object.fromEntries(TIERS.map((tier) => {
     const obligation = getAuthoritativeTierRangeStatus(ledger, tier, range);
     return [tier, {
       obligation,
-      dispatch: enabledTiers.includes(tier) && obligation?.safely_committed !== true
+      dispatch: !blocked && enabledTiers.includes(tier) && obligation?.safely_committed !== true
         && !isAuthoritativeTierRangeSafelyCovered(ledger, tier, range),
     }];
   }));
@@ -205,6 +210,12 @@ export function deriveMemorizeResumeEligibility({
     eligible: false, mode: 'blocked', reason_code: 'provider_runtime_not_reconciled',
     next_eligible_action: action, obligation_id: pending?.obligation_id ?? null,
     provider_call_required: false, running_count: currentRunningCount,
+  };
+  const blocker = projection.pending_obligations?.find((item) => item.current_state === 'blocked');
+  if (blocker) return {
+    eligible: false, mode: 'blocked', reason_code: blocker.exact_reason_code ?? 'recovery_change_required',
+    next_eligible_action: 'stop_blocked', obligation_id: blocker.obligation_id,
+    provider_call_required: false,
   };
   if (!pending || !action) return {
     eligible: false, mode: 'blocked', reason_code: projection.pending_obligation_count > 0

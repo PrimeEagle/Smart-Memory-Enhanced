@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.120] - 2026-12-27
+
+- Memorize Chat stops after the first HTTP 403 or other non-retryable provider refusal. It preserves committed work and blocks repeat requests, including automatic Resume after reload. Transient failures retain their retry limits.
+- Recovery status identifies the HTTP refusal and suggests checking the provider URL, credentials and portal access rules. Diagnostics distinguish direct and proxied requests without exposing URLs or credentials.
+- Long-Term quarantines duplicate claims across owners with overlapping citations, even when categories differ. Recovery reviews only the affected owners against the cited messages and preserves verified work.
+- Improved SillyTavern 1.20 compatibility by serializing chat saves, retrying transient integrity conflicts and handling brief embedding connection failures.
+- Added integration coverage for direct and proxied HTTPS refusals, interrupted recovery, checkpoint reload and disputed ownership.
+
 ## [0.9.119] - 2026-12-18
 
 - Memorize Chat now continues automatically from a saved checkpoint when the same safety checks used by **Resume Incomplete Run** authorize the next action. It keeps the same logical run and request limits.

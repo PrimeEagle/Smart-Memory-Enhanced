@@ -6,6 +6,7 @@ import { deriveRunStatus, normalizeRunStatusReport } from './run-status-utils.js
 import { assertSerializableDomain } from './serializable-domain.js';
 import { isOperatorMemorizeStop } from './memorize-stop-control.js';
 import { isActiveMemorizeCheckpoint } from './memorize-controller-heartbeat.js';
+import { providerRequiresIntervention } from './provider-dispatch-boundary.js';
 
 const cloneProjectionValue = (value) => {
   if (Array.isArray(value)) return value.map((item) => cloneProjectionValue(item));
@@ -63,6 +64,17 @@ export function selectRecoveryPresentation(input = {}) {
   } = input;
   const authority = recovery?.authoritative_recovery ?? null;
   const running = runtimeRunning || authority?.state === 'actively_running';
+  const refusal = [authority?.resume_blockers?.[0]?.reason_code, recovery?.blocked_reason_code,
+    rawSummary?.reason_code].find(providerRequiresIntervention);
+  if (!running && refusal && (!checkpoint || authority?.state === 'resume_blocked' || recovery?.blocked)) {
+    const status = refusal.slice('provider_http_'.length);
+    return Object.freeze({
+      visible: true, disabled: true, label: 'Recovery Change Required',
+      title: 'Repeating this request cannot resolve the HTTP refusal.',
+      status_text: `Blocked — HTTP ${status}. Check the provider URL, credentials and portal access rules. Safely completed work remains preserved. Inspect diagnostics before starting another run.`,
+      auto_resume_eligible: false,
+    });
+  }
   if (!checkpoint) {
     const reason = rawSummary?.reason_code
       ? ` Reason: ${formatIdentifier(rawSummary.reason_code, 'unknown reason')}.` : '';

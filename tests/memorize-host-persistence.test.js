@@ -243,7 +243,51 @@ const { detectSceneBreakAIBatch } = await import(scenesRuntimeUrl);
 const { saveCharacterEntityRegistry, loadCharacterEntityRegistry } = await import(registryRuntimeUrl);
 const boundedTransportSettings = { source: 'main', provider_request_delay_ms: -1 };
 globalThis.smeTestBoundedTransportSettings = { [MODULE_NAME]: boundedTransportSettings };
-const { generateMemorySummarize } = await import(memoryTransportUrl);
+const { generateMemorySummarize, generateMemoryExtract, retryTransientMemoryOperation } = await import(memoryTransportUrl);
+
+test('HTTPS denial records the actual OpenAI-compatible route without retry or proxy fallback', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalSettings = { ...boundedTransportSettings };
+  globalThis.smeTestBoundedHostCall = () => ({ chatMetadata: {} });
+  try {
+    for (const direct of [true, false]) {
+      const requests = [];
+      Object.assign(boundedTransportSettings, { source: 'openai_compatible',
+        openai_compat_url: 'https://gateway.example/v1', openai_compat_direct_streaming: direct });
+      globalThis.fetch = async (url) => {
+        requests.push(url);
+        return new Response('private denial', { status: 403 });
+      };
+      await assert.rejects(generateMemoryExtract('Test excerpt.'), (error) => {
+        assert.equal(error.status, 403, error.stack);
+        assert.equal(error.sme_request_diagnostics.endpoint_category, direct ? 'direct-nonstream' : 'sillytavern-proxy');
+        return true;
+      });
+      assert.deepEqual(requests, [direct ? 'https://gateway.example/v1/chat/completions'
+        : '/api/backends/chat-completions/generate']);
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    delete globalThis.smeTestBoundedHostCall;
+    delete boundedTransportSettings.openai_compat_url;
+    delete boundedTransportSettings.openai_compat_direct_streaming;
+    Object.assign(boundedTransportSettings, originalSettings);
+  }
+});
+
+test('HTTP refusals inside generic provider wrappers do not enter transport backoff', async () => {
+  for (const status of [400, 401, 403, 404, 422]) {
+    let calls = 0;
+    const error = new Error('API request failed', { cause: new Error('wrapped', {
+      cause: { response: { status } },
+    }) });
+    await assert.rejects(retryTransientMemoryOperation(async () => {
+      calls++;
+      throw error;
+    }), (caught) => caught === error);
+    assert.equal(calls, 1);
+  }
+});
 hooks.deregister();
 delete globalThis.smeTestBoundedTransportSettings;
 
@@ -964,7 +1008,8 @@ for (const boundary of ['checkpoint', 'commit']) {
   });
 }
 
-for (const mode of ['no-update', 'record', 'receipt-failure', 'transport-failure', 'internal-session-retry',
+for (const mode of ['no-update', 'record', 'receipt-failure', 'transport-failure', 'transport-refusal', 'internal-session-retry',
+  'session-refusal', 'internal-session-retry-refusal', 'owner-dispute-resume',
   'internal-session-retry-invalid-json-citations', 'journal-reconciliation',
   'journal-reconciliation-verifier-duplicate',
   'malformed-longterm-repartition', 'owner-coverage-resume', 'owner-no-update-resume', 'owner-budget-resume',
@@ -1003,7 +1048,8 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
     : mode === 'owner-reboot-recovery' ? 'Long-Term reboot during targeted recovery preserves saved owner and resumes only the pending owner'
     : `real Long-Term adapter: ${mode}`, async () => {
   const rejectReceipt = mode === 'receipt-failure';
-  const rejectTransport = mode === 'transport-failure';
+  const refusal = mode.endsWith('refusal');
+  const rejectTransport = mode === 'transport-failure' || mode === 'transport-refusal';
   const internalRetry = mode.startsWith('internal-session-retry');
   const responseBoundary = mode.startsWith('response-');
   const shapeReplay = mode === 'response-shape-replay';
@@ -1023,7 +1069,7 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
   const reconcileJournal = mode.startsWith('journal-reconciliation');
   const verifierDuplicate = mode === 'journal-reconciliation-verifier-duplicate';
   const malformedLongTerm = mode === 'malformed-longterm-repartition';
-  const producesRecord = mode === 'record' || internalRetry || responseBoundary || repartition || reconcileJournal;
+  const producesRecord = mode === 'record' || mode === 'session-refusal' || internalRetry || responseBoundary || repartition || reconcileJournal;
   const logical_run_id = 'real-longterm-first-chunk';
   let metadata = { active_catchup_run_id: logical_run_id,
     ledger: createMemorizeExecutionAggregate(logical_run_id) };
@@ -1150,6 +1196,7 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
     if (mode.startsWith('owner-')) {
       const exhaustion = mode === 'owner-budget-resume';
       const recoveredNoUpdate = mode === 'owner-no-update-resume';
+      const dispute = mode === 'owner-dispute-resume';
       const invalidCitation = mode === 'owner-invalid-citation-resume';
       const outsideCitation = mode === 'owner-outside-citation-resume';
       const gracefulCheckpoint = mode === 'owner-graceful-checkpoint';
@@ -1163,6 +1210,11 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
         { owner: 'B', type: 'fact', content: 'B keeps keys by the door.',
           source_indices: invalidCitation ? [null, 3] : outsideCitation ? [3, 20] : [] },
       ], no_update_owners: ['C'] };
+      if (dispute) {
+        firstReply.records[1].source_indices = [3];
+        firstReply.records.push({ ...firstReply.records[1], owner: 'C', source_indices: [3, 4] });
+        firstReply.no_update_owners = [];
+      }
       const requestedScopes = [];
       const writeOwners = [];
       const checkpointFor = (data) => ({ status: 'awaiting_manual_resume', next_source_offset: 0,
@@ -1210,7 +1262,11 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
             stopRequested = gracefulCheckpoint;
             return JSON.stringify(firstReply);
           }
-          assert.deepEqual(owners, ['B']);
+          assert.deepEqual(owners, dispute ? ['B', 'C'] : ['B']);
+          if (dispute) {
+            assert.match(prompt, /OWNERSHIP REVIEW:.*"owners":\["B","C"\],"source_index":3/);
+            return JSON.stringify({ records: [firstReply.records[1]], no_update_owners: ['C'] });
+          }
           assert.match(prompt, /OWNER COVERAGE RECOVERY:.*identify the numbered source evidence/);
           if (rebootRecovery && requestedScopes.length === 2) {
             throw Object.assign(new Error('page disappeared before the response'), { code: MEMORY_REQUEST_PAUSED });
@@ -1240,9 +1296,10 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
       assert.deepEqual(writeOwners, ['A']);
       const work = () => selectMemorizeSourceTierWork(metadata.ledger, range, ['longterm']).longterm.obligation;
       const firstLeaf = saved.ledger.obligations[work().obligation_id];
-      assert.equal(firstLeaf.lifecycle.unresolved_fragment_ids.length, 1);
+      assert.equal(firstLeaf.lifecycle.unresolved_fragment_ids.length, dispute ? 2 : 1);
       const firstFragment = firstLeaf.lifecycle.unresolved_fragment_ids[0];
-      assert.ok(firstFragment.endsWith(invalidCitation ? ':invalid_source_provenance'
+      assert.ok(firstFragment.endsWith(dispute ? ':cross_owner_duplicate_assignment'
+        : invalidCitation ? ':invalid_source_provenance'
         : outsideCitation ? ':source_provenance_outside_window' : ':missing_source_provenance'));
       reload();
       const resume = () => {
@@ -1311,13 +1368,14 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
         assert.equal(metadata.ledger.obligations[work().obligation_id].budget_state.transmitted_attempt_ids.length, 3);
       } else {
         assert.equal(second.kind, recoveredNoUpdate ? 'complete_no_update' : 'complete');
-        assert.deepEqual(requestedScopes, rebootRecovery ? [requiredOwners, ['B'], ['B']] : [requiredOwners, ['B']]);
+        assert.deepEqual(requestedScopes, rebootRecovery ? [requiredOwners, ['B'], ['B']]
+          : [requiredOwners, dispute ? ['B', 'C'] : ['B']]);
         assert.deepEqual(writeOwners, recoveredNoUpdate ? ['A'] : ['A', 'B']);
         const leaf = saved.ledger.obligations[firstLeaf.obligation_id];
         assert.equal(leaf.checkpoint_eligible, true);
         assert.deepEqual(leaf.lifecycle.unresolved_fragment_ids, []);
         assert.deepEqual(recoveredNoUpdate ? leaf.lifecycle.explicit_no_update_fragment_ids
-          : leaf.lifecycle.recovered_fragment_ids, [firstFragment]);
+          : leaf.lifecycle.recovered_fragment_ids, firstLeaf.lifecycle.unresolved_fragment_ids);
         assert.equal(saved.ledger.execution_kernel.recovery_capsules[leaf.obligation_id], undefined);
         assert.equal(projectMemorizeObligationLedger(saved.ledger).invariants.valid, true);
         metadata.catch_up_checkpoint = checkpointFor(metadata);
@@ -1371,7 +1429,7 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
         }
         assert.equal(Object.values(saved.ledger.obligations)[0].current_state, 'provider_running');
         assert.equal(saved.live_memory_health.provider_attempt_audit.recent_attempts[0].transmission_started, true);
-        if (rejectTransport && calls === 1) throw Object.assign(new Error('private provider body'), { status: 503 });
+        if (rejectTransport && calls === 1) throw Object.assign(new Error('private provider body'), { status: refusal ? 403 : 503 });
         return didReply;
       },
     });
@@ -1379,13 +1437,23 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
     if (rejectReceipt) {
       await assert.rejects(run, (error) => error === failure && error.sme_origin !== 'provider_transport');
     } else if (rejectTransport) {
-      await assert.rejects(run, (error) => error.status === 503);
+      await assert.rejects(run, (error) => error.status === (refusal ? 403 : 503));
       assert.equal(calls, 1);
       const journal = exportProviderCompletionJournal(saved);
       assert.equal(journal.entries[0].ledger_transition.status, 'applied_verified');
       assert.equal(inspectProviderCompletionConsistency({
         metadata: saved, ledger: saved.ledger, provider_audit: saved.live_memory_health.provider_attempt_audit,
       }).consistent, true);
+      if (refusal) {
+        assert.equal(journal.entries[0].transport_failure.http_status, 403);
+        assert.equal(saved.live_memory_health.provider_attempt_audit.recent_attempts[0].recoverable, false);
+        const work = selectMemorizeSourceTierWork(structuredClone(saved.ledger), { start: 0, end: 19 }, ['longterm', 'session']);
+        assert.equal(work.longterm.obligation.current_state, 'blocked');
+        assert.equal(work.longterm.obligation.reason_code, 'provider_http_403');
+        assert.equal(work.longterm.dispatch, false);
+        assert.equal(work.session.dispatch, false);
+        return;
+      }
       const report = selectDiagnosticsProjection({ current: {
         catch_up_recovery: { available: true, resumable: true, resume_can_make_progress: true,
           next_eligible_recovery_action: 'dispatch_provider_request', safely_committed_offset: 0 },
@@ -2227,10 +2295,19 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
                 source_indices: [3, 20], importance: 2, permanence: 'session',
               }] });
             }
-            if (sessionCalls === 2) throw Object.assign(new Error('scripted retry failure'), { status: 503 });
+            if (sessionCalls === 2) throw Object.assign(new Error('scripted retry failure'), { status: refusal ? 403 : 503 });
             return 'NONE';
           };
-          await extractSessionMemories(messages, null, { executionContext: makeExecutionContext('internal-retry') });
+          const extraction = extractSessionMemories(messages, null, { executionContext: makeExecutionContext('internal-retry') });
+          if (refusal) {
+            await assert.rejects(extraction, { sme_reason_code: 'provider_http_403' });
+            assert.equal(sessionCalls, 2);
+            const leaf = Object.values(saved.ledger.obligations).find((item) => item.tier === 'session');
+            assert.equal(leaf.current_state, 'blocked');
+            assert.equal(leaf.exact_reason_code, 'provider_http_403');
+            return;
+          }
+          await extraction;
           const failedAttempts = saved.live_memory_health.provider_attempt_audit.recent_attempts
             .filter((attempt) => attempt.tier === 'session' && attempt.terminal_outcome === 'provider_failure');
           assert.equal(failedAttempts.length, 1, JSON.stringify({ sessionCalls,
@@ -2257,9 +2334,38 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
           sessionCalls++;
           const leaf = Object.values(saved.ledger.obligations).find((item) => item.tier === 'session');
           assert.equal(leaf.current_state, 'provider_running');
-          if (sessionCalls === 1) throw Object.assign(new Error('private Session body'), { status: 503 });
+          if (sessionCalls === 1) throw Object.assign(new Error('private Session body'), { status: refusal ? 403 : 503 });
           return '[detail:2:session:sources=3] Adam Lawson left the spare key on the kitchen table.';
         };
+        if (refusal) {
+          const range = { start: 0, end: 19 };
+          const runSession = () => runSessionActionController({
+            read_ledger: () => metadata.ledger, source_range: range,
+            extract: (selected) => executeSessionTier(messages, null, {
+              executionContext: makeExecutionContext('reloaded', selected.action),
+            }, extractSessionMemories),
+            aggregate: () => assert.fail('single leaf does not aggregate'),
+          });
+          const result = await runSession();
+          assert.equal(result.status, 'blocked');
+          assert.equal(result.reason_code, 'provider_http_403');
+          assert.equal(sessionCalls, 1);
+          metadata = structuredClone(saved);
+          const checkpoint = { ...metadata.catch_up_checkpoint, status: 'awaiting_manual_resume',
+            run_manifest: { ...metadata.catch_up_checkpoint.run_manifest, obligation_ledger: metadata.ledger } };
+          const { authority } = evaluateCatchUpResumePreflight(checkpoint, metadata);
+          assert.equal(authority.resume_eligible, false);
+          assert.equal(authority.provider_call_permitted, false);
+          assert.equal(authority.resume_blockers[0].reason_code, 'provider_http_403');
+          const panel = selectRecoveryPresentation({ checkpoint, recovery: { authoritative_recovery: authority } });
+          assert.equal(panel.disabled, true);
+          assert.equal(panel.auto_resume_eligible, false);
+          assert.match(panel.status_text, /HTTP 403.*portal access/);
+          assert.equal((await runSession()).status, 'blocked');
+          assert.equal(sessionCalls, 1);
+          assert.deepEqual(saved.saved_records.map((record) => record.id), [recordId]);
+          return;
+        }
         await assert.rejects(extractSessionMemories(messages, null, {
           executionContext: makeExecutionContext('reloaded'),
         }), (error) => error.status === 503);

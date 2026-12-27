@@ -1,4 +1,5 @@
 /** Durable write-ahead journal for the provider -> canonical-state boundary. */
+import { providerFailureState } from './provider-dispatch-boundary.js';
 import { assertSerializableDomain, cloneSerializableDomain }
   from './serializable-domain.js';
 
@@ -69,7 +70,8 @@ export function acknowledgeProviderCompletionLedger(metadata, command, receipt) 
     || receipt?.command_id !== command.command_id
     || receipt.attempt_id !== command.attempt_id
     || receipt.obligation_leaf_id !== command.obligation_leaf_id || receipt.ignored === true
-    || (transportFailure && (receipt.resulting_state !== 'pending_recovery' || receipt.checkpoint_eligible))) {
+    || (transportFailure && (receipt.resulting_state !== providerFailureState(command.reason_code)
+      || receipt.checkpoint_eligible))) {
     throw Object.assign(new Error('Provider journal acknowledgement lacks the exact kernel receipt.'), {
       code: 'SME_PROVIDER_COMPLETION_RECEIPT_INVALID',
     });

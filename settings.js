@@ -113,6 +113,7 @@ import {
   getCompletedRecoveryChildKeys,
   getAuthoritativeTierRangeStatus,
   selectMemorizeSourceTierWork,
+  getSourceDispatchBlocker,
   stageMemorizeSourceCheckpoint,
   rebuildMemorizeManifestProjection,
 } from './memorize-authority-model.js';
@@ -303,8 +304,8 @@ import {
 } from './shortterm-recovery-utils.js';
 
 const SME_BUILD_IDENTITY = Object.freeze({
-  extension_version: '0.9.119',
-  build_fingerprint: 'sme-v0.9.119-automatic-memorize-continuation-r1',
+  extension_version: '0.9.120',
+  build_fingerprint: 'sme-v0.9.120-provider-refusal-owner-review-r1',
   recovery_schema_version: SHORTTERM_RECOVERY_SCHEMA_VERSION,
   loaded_module_schema_versions: Object.freeze({
     shortterm_recovery: SHORTTERM_RECOVERY_SCHEMA_VERSION,
@@ -6407,6 +6408,12 @@ export function bindSettingsUI(ctrl) {
         const tierWork = selectMemorizeSourceTierWork(authoritativeLedger, canonicalSourceRange, enabledSourceTiers);
         const stopBeforeNextSourceAction = () => {
           if (ctrl.catchUpCancelled) return true;
+          const blocker = getSourceDispatchBlocker(checkpoint.run_manifest.obligation_ledger);
+          if (blocker) {
+            ctrl.catchUpCancelled = true;
+            ctrl.catchUpStopReason = blocker.exact_reason_code ?? 'recovery_change_required';
+            return true;
+          }
           if (memorizeStop.intent !== MEMORIZE_STOP_AT_CHECKPOINT) return false;
           const remaining = selectMemorizeSourceTierWork(checkpoint.run_manifest.obligation_ledger,
             canonicalSourceRange, enabledSourceTiers);
@@ -6511,7 +6518,8 @@ export function bindSettingsUI(ctrl) {
             if (chunkTransaction.checkpoint_failure) throw chunkTransaction.checkpoint_failure;
             if (err?.code === MEMORY_REQUEST_PAUSED) return { decision: 'cancelled' };
             recordCatchUpError('Long-Term multi-owner extraction error', err, 'long-term');
-            return { decision: 'terminal_failure', reason_code: err?.code ?? 'internal_exception',
+            return { decision: err?.sme_recovery_blocked ? 'stop_blocked' : 'terminal_failure',
+              reason_code: err?.sme_reason_code ?? err?.code ?? 'internal_exception',
               outcome: null, attempts_used: 0,
               root_error_recorded: true,
               maximum_attempts: Math.max(1, Number(settings.provider_max_retries ?? 5) + 1) };
@@ -6536,9 +6544,8 @@ export function bindSettingsUI(ctrl) {
               },
             };
             recordCatchUpOperationalPause('Long-Term recovery paused', pauseSignal, 'long-term');
-          } else if (longtermSchedule.decision === 'stop_blocked'
-            || (longtermSchedule.decision === 'terminal_failure'
-              && longtermSchedule.root_error_recorded !== true)) {
+          } else if (['stop_blocked', 'terminal_failure'].includes(longtermSchedule.decision)
+            && longtermSchedule.root_error_recorded !== true) {
             const error = new Error('Long-Term recovery cannot continue automatically.');
             error.code = longtermSchedule.reason_code;
             error.sme_origin = 'validation';
@@ -9759,13 +9766,15 @@ export function bindSettingsUI(ctrl) {
       const terminalCheckpoint = catchUpContext.chatMetadata[META_KEY].catch_up_checkpoint;
       if (ctrl.catchUpCancelled || resumableFinalizationFailure) {
         if (terminalCheckpoint) {
-          const recoveryChangeRequired = summarizeCatchUpCheckpoint(terminalCheckpoint).blocked
+          const sourceBlocker = getSourceDispatchBlocker(terminalCheckpoint.run_manifest.obligation_ledger);
+          const recoveryChangeRequired = Boolean(sourceBlocker) || summarizeCatchUpCheckpoint(terminalCheckpoint).blocked
             || ctrl.catchUpStopReason === 'recovery_change_required';
           terminalCheckpoint.status = recoveryChangeRequired
             ? 'blocked_recovery_change_required' : 'awaiting_manual_resume';
           const terminalReasonCode = isOperatorMemorizeStop(ctrl.catchUpStopReason) ? ctrl.catchUpStopReason
             : resumableFinalizationFailure
             ? 'finalization_phase_failed'
+            : sourceBlocker?.exact_reason_code ? sourceBlocker.exact_reason_code
             : terminalCheckpoint.run_manifest?.terminal_reason_code === 'tier_coverage_incomplete'
               ? 'tier_coverage_incomplete'
               : ctrl.catchUpStopReason ?? 'manual_cancel';

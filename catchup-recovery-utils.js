@@ -391,9 +391,9 @@ export function summarizeCatchUpCheckpoint(checkpoint) {
     && !exactPending?.next_eligible_action;
   const statusBlocked = ['blocked_recovery_change_required',
     'blocked_reconciliation_required', 'terminal_failure'].includes(checkpoint.status);
-  const blocked = pendingWithoutAction || statusBlocked;
-  const blockedReasonCode = exactPending?.exact_reason_code
-    ?? blockedObligations[0]?.exact_reason_code
+  const blocked = pendingWithoutAction || statusBlocked || blockedObligations.length > 0;
+  const blockedReasonCode = blockedObligations[0]?.exact_reason_code
+    ?? exactPending?.exact_reason_code
     ?? (statusBlocked ? 'recovery_change_required' : null);
   const operationalPause = exactPending?.current_state === 'operationally_paused' ? {
     obligation_id: exactPending.obligation_id,

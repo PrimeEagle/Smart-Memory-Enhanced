@@ -31,7 +31,7 @@ import { assignCandidateIdentity, candidateIdentityOf } from './candidate-identi
 import { executeEffectPlanAggregate, validateEffectPlanAggregate }
   from './runtime-effect-executor.js';
 import { assertSerializableDomain } from './serializable-domain.js';
-import { describeProviderTransportFailure } from './provider-dispatch-boundary.js';
+import { classifyProviderTransportFailure } from './provider-dispatch-boundary.js';
 
 const OWNER_SCOPE = '@multi-owner';
 
@@ -75,9 +75,12 @@ export async function extractAndStoreMultiOwnerMemories(
   ));
   const capabilities = { ...getMemoryProviderCapabilities(), simple_json_records: true };
   const recoveringOwnerCoverage = execution.provider.selected_recovery_action === 'recover_missing_owner_coverage';
+  const disputes = recoveringOwnerCoverage ? (options.priorOwnerCoverage?.ownership_disputes ?? [])
+    .filter((item) => item.owners.every((owner) => owners.includes(owner))) : [];
+  const adjudication = disputes.length ? `\n\nOWNERSHIP REVIEW: The same claim was assigned to multiple owners. Re-read the cited sources and identify the subject, not just the speaker. Assign each supported claim only once. Omit ambiguous claims; do not guess. Review: ${JSON.stringify(disputes)}` : '';
   const basePrompt = `${buildMultiOwnerLongtermPrompt(sourcePrompt(sourceMessages), owners)}${
     recoveringOwnerCoverage ? '\n\nOWNER COVERAGE RECOVERY: For each listed owner, identify the numbered source evidence before writing each claim. Cite those exact indices. If an owner has no supported record, list that owner in no_update_owners instead of returning an uncited record.' : ''}`;
-  const request = buildStructuredMemoryProviderRequest(basePrompt, {
+  const request = buildStructuredMemoryProviderRequest(basePrompt + adjudication, {
     tier: 'longterm', owner: null, allowedOwners: owners, capabilities, sourceMessageCount: sourceMessages.length,
   });
   const requestBudget = getMemoryRequestBudget(responseLength);
@@ -244,7 +247,7 @@ export async function extractAndStoreMultiOwnerMemories(
         attention_reason_codes: ['local_completion_replay_failure'] });
       throw fail(error);
     }
-    const transportFailure = describeProviderTransportFailure(error);
+    const transportFailure = classifyProviderTransportFailure(error);
     if (!pipeline.atomicCompletionEnabled) finishProviderAttempt(metadata, attempt, {
       terminal_outcome: 'provider_failure', recoverable: true, failure_classification: transportFailure.code,
     });
@@ -441,8 +444,10 @@ export async function extractAndStoreMultiOwnerMemories(
       const parsed = structured.accepted ? structured.records : [];
       applyDirectProvenance(parsed, sourceMessages, 0, originalIndices);
       parsed.forEach((memory, index) => {
+        // A later owner review can yield different records at the same position.
+        // Replaying the journal retains the original attempt identity.
         memory._memorize_candidate_id ??=
-          `multi-owner:${pipeline.leafObligationId}:${owner}:${index}`;
+          `multi-owner:${pipeline.leafObligationId}:${attempt?.attempt_id}:${owner}:${index}`;
         assignCandidateIdentity(memory, memory._memorize_candidate_id);
       });
       const candidateIdsForOwner = parsed.map((memory) => candidateIdentityOf(memory));
@@ -476,6 +481,7 @@ export async function extractAndStoreMultiOwnerMemories(
     partitions: partition.partitions,
     no_update_owners: partition.no_update_owners,
     rejected: partition.rejected,
+    ownership_disputes: partition.ownership_disputes,
     owner_results: ownerPlans,
     prior: options.priorOwnerCoverage,
   });
@@ -609,6 +615,7 @@ export async function extractAndStoreMultiOwnerMemories(
   const verifiedCoverage = projectMultiOwnerCoverage({
     required_owners: requiredOwners, partitions: partition.partitions,
     no_update_owners: partition.no_update_owners, rejected: partition.rejected,
+    ownership_disputes: partition.ownership_disputes,
     owner_results: ownerResults, prior: options.priorOwnerCoverage,
   });
   if (JSON.stringify(verifiedCoverage) !== JSON.stringify(ownerCoverage)) {

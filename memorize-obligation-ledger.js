@@ -1,5 +1,6 @@
 import { acknowledgeJournalTransition, requireAppliedLifecycleResult } from './memorize-lifecycle-coordinator.js';
 import { cloneSerializableDomain } from './serializable-domain.js';
+import { providerFailureState, providerRequiresIntervention } from './provider-dispatch-boundary.js';
 import { findCurrentRunProviderCompletion, reconcileProviderCompletionReceipt } from './provider-completion-journal.js';
 
 /**
@@ -622,6 +623,9 @@ export function applyMemorizeLifecycleEvent(ledgerValue, identity = {}, event = 
       break;
     }
     case 'provider_attempt_registered':
+      if (priorState === 'blocked' && providerRequiresIntervention(existing?.exact_reason_code)) {
+        return recordSemanticViolation(ledger, identity, event, 'provider_intervention_required');
+      }
       if (!event.provider_attempt_id) return recordSemanticViolation(ledger, identity, event,
         'provider_attempt_registered_without_attempt_id', { missing_evidence: ['provider_attempt_id'] });
       if (!['unattempted', 'pending_recovery', 'operationally_paused', 'blocked',
@@ -668,12 +672,15 @@ export function applyMemorizeLifecycleEvent(ledgerValue, identity = {}, event = 
         ...details, exact_reason_code: 'downstream_parser_pending',
       });
       break;
-    case 'provider_transport_failed':
-      result = transitionForSemanticEvent(ledger, identity, event, 'pending_recovery', {
+    case 'provider_transport_failed': {
+      const state = providerFailureState(event.reason_code);
+      result = transitionForSemanticEvent(ledger, identity, event, state, {
         ...details, exact_reason_code: event.reason_code ?? 'provider_transport_failure',
-        next_eligible_action: event.next_action ?? 'dispatch_provider_request',
+        next_eligible_action: state === 'blocked' ? 'stop_blocked'
+          : event.next_action ?? 'dispatch_provider_request',
       });
       break;
+    }
     case 'parser_accepted':
     case 'parser_partially_accepted':
     case 'parser_rejected': {

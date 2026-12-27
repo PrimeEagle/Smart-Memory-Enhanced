@@ -54,6 +54,19 @@ test('production batch boundary preserves a malformed result for bounded recover
     ['Alex Mercer', 'Aster Graves']);
 });
 
+test('a disputed claim cannot escape quarantine by changing its category or adding citations', () => {
+  const result = partitionMultiOwnerLongtermResponse(JSON.stringify({ records: [
+    { owner: 'A', type: 'fact', content: 'Keeps a spare key.', source_indices: [1] },
+    { owner: 'B', type: 'detail', content: 'Keeps a spare key.', source_indices: [1, 2] },
+    { owner: 'C', type: 'fact', content: 'Keeps a spare key.', source_indices: [3] },
+  ], no_update_owners: ['A', 'B'] }), { allowed_owners: ['A', 'B', 'C'], source_indices: [1, 2, 3] });
+  assert.deepEqual(result.ownership_disputes, [{ owners: ['A', 'B'], source_index: 1 }]);
+  assert.deepEqual(result.targeted_recovery_owners, ['A', 'B']);
+  assert.deepEqual(result.no_update_owners, []);
+  assert.equal(result.partitions.C.length, 1);
+  assert.equal(result.accepted_record_count, 1);
+});
+
 test('unknown, ungrounded, and mixed-owner duplicates are quarantined', () => {
   const result = partitionMultiOwnerLongtermResponse(JSON.stringify({ records: [
     { owner: 'Unknown', type: 'fact', content: 'x', source_indices: [0] },
