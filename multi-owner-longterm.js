@@ -1,6 +1,7 @@
 import { LONGTERM_CANDIDATE_MIN_LENGTH, LONGTERM_CANDIDATE_MAX_LENGTH } from './constants.js';
 import { validateStructuredCitations } from './structured-memory-citations.js';
 import { projectMultiOwnerCoverage } from './multi-owner-coverage.js';
+import { timeLocal } from './memorize-timing.js';
 
 const normalize = (value) => String(value ?? '').trim().toLocaleLowerCase();
 const freeze = (value) => {
@@ -112,9 +113,9 @@ export async function dispatchMultiOwnerLongtermBatch({
   const response = await dispatch(request);
   return Object.freeze({
     response,
-    partition: partitionMultiOwnerLongtermResponse(response, {
+    partition: timeLocal(() => partitionMultiOwnerLongtermResponse(response, {
       allowed_owners: owners, source_indices: sourceIndices,
-    }),
+    })),
     physical_request_count: 1,
   });
 }

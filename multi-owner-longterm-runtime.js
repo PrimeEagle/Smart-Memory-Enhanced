@@ -4,6 +4,7 @@ import { estimateTokens } from './constants.js';
 import { generateMemoryExtract, getMemoryProviderCapabilities, getMemoryRequestBudget }
   from './generate.js';
 import { MEMORY_REQUEST_PAUSED } from './memorize-stop-control.js';
+import { timeLocal } from './memorize-timing.js';
 import { applyDirectProvenance } from './grounding.js';
 import { parseExtractionOutput } from './parsers.js';
 import { buildMultiOwnerLongtermPrompt, dispatchMultiOwnerLongtermBatch,
@@ -438,9 +439,9 @@ export async function extractAndStoreMultiOwnerMemories(
   let added = 0;
   ownerPlans = await persistMultiOwnerLongtermPartitions({ owners, partition,
     prepare_records: async (owner, records) => {
-      const structured = parseStructuredMemoryResponse(JSON.stringify({ records }), {
+      const structured = timeLocal(() => parseStructuredMemoryResponse(JSON.stringify({ records }), {
         tier: 'longterm', parse: parseExtractionOutput,
-      });
+      }));
       const parsed = structured.accepted ? structured.records : [];
       applyDirectProvenance(parsed, sourceMessages, 0, originalIndices);
       parsed.forEach((memory, index) => {

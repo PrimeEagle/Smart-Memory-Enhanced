@@ -3,13 +3,14 @@
  * saveChatMetadata() as usual; while a transaction is active, it records that
  * metadata changed instead of saving intermediate, half-processed state.
  */
-import { getRequestHeaders, saveChat, saveSettingsDebounced } from '../../../../script.js';
+import { getRequestHeaders, saveSettingsDebounced } from '../../../../script.js';
 // Namespace import: reads SillyTavern's live save flag and current chat.
 import * as hostScript from '../../../../script.js';
 import { extension_settings } from '../../../extensions.js';
 import { MODULE_NAME, META_KEY } from './constants.js';
 import { createTransactionLease, inspectTransactionLease } from './catchup-transaction-lease.js';
 import { assertSerializableDomain, cloneSerializableDomain } from './serializable-domain.js';
+import { beginTimingScope, endTimingScope, timeLocal, timeOperation, startTiming } from './memorize-timing.js';
 
 const transactionDataBoundary = (path) => ({ path, stage: 'transaction_state_snapshot',
   operation_type: 'memorize_transaction' });
@@ -83,6 +84,7 @@ export function beginCatchUpTransaction(context, ownership = {}) {
     settingsBefore: cloneTransactionData(extension_settings[MODULE_NAME] ?? {}, settingsSnapshotPath),
     metadataDirty: false,
     durableCheckpointCount: 0,
+    timing: beginTimingScope(ownership.logical_run_id),
   };
   return activeTransaction;
 }
@@ -100,21 +102,34 @@ export function inspectCatchUpTransactionLease(transaction, lease) {
  * The only asynchronous callback mutation/checkpoint entry point. Stale leases
  * are typed local rejections; true storage failures continue to throw.
  */
-export async function mutateAndCheckpointCatchUpTransaction(transaction, lease, mutation) {
+// These receipts describe intent, not an external effect. Registration and
+// transmission remain separate durable fences, and response retention, plans,
+// owner writes and terminal receipts always flush immediately.
+function isPreparationProgress(lease, phase) {
+  return (lease.callback_type === 'memorize_action_receipt'
+    && ['action_selected', 'action_started', 'provider_attempt_registered', 'provider_request_started'].includes(phase))
+    || (lease.callback_type === 'provider_await_point' && phase === 'provider_request');
+}
+
+export async function mutateAndCheckpointCatchUpTransaction(transaction, lease, mutation, phase = null) {
   const before = inspectCatchUpTransactionLease(transaction, lease);
   if (!before.allowed) return before;
-  const value = await mutation();
+  const value = await timeOperation('local_processing', mutation, transaction.timing);
   const after = inspectCatchUpTransactionLease(transaction, lease);
   if (!after.allowed) return { ...after, mutation_completed_in_memory: true };
   transaction.revision++;
-  await checkpointCatchUpTransaction(transaction);
+  const staged = isPreparationProgress(lease, phase);
+  if (staged) {
+    transaction.metadataDirty = true;
+    if (transaction.timing) transaction.timing.staged++;
+  } else await checkpointCatchUpTransaction(transaction);
   return {
     allowed: true,
-    disposition: 'checkpoint_persisted_under_current_lease',
+    disposition: staged ? 'progress_staged_under_current_lease' : 'checkpoint_persisted_under_current_lease',
     reason_code: null,
     captured_lease: { ...lease },
     current_transaction: terminalSnapshot(transaction),
-    durable_mutation_performed: true,
+    durable_mutation_performed: !staged,
     value,
   };
 }
@@ -153,6 +168,7 @@ function restoreObject(target, snapshot) {
 export function rollbackCatchUpTransaction(transaction) {
   if (!transaction) return null;
   if (transaction.state !== 'active') return terminalSnapshot(transaction);
+  endTimingScope(transaction.timing);
   const { context, metadataExisted, metadataBefore, settingsBefore } = transaction;
   try {
     if (!context.chatMetadata) context.chatMetadata = {};
@@ -182,12 +198,14 @@ function makeSaveError(response, label) {
   error.status = response.status;
   error.code = 'SME_CHAT_SAVE_HTTP_ERROR';
   error.sme_origin = 'persistence';
-  error.sme_failure_stage = 'group_chat_save';
-  error.retryAfter = response.headers.get('Retry-After');
+  error.sme_failure_stage = label === 'Group chat save' ? 'group_chat_save' : 'chat_save';
+  error.retryAfter = response.headers?.get?.('Retry-After');
   return error;
 }
 
 const SAVE_ATTEMPTS = 4;
+const SAVE_DEADLINE_MS = 120_000;
+const checkpointRequests = new WeakMap();
 
 /**
  * SillyTavern rejects a chat save if the file changes while it is being checked, and its own
@@ -198,32 +216,33 @@ function queueChatSaves() {
   window.smeChatSavesQueued = true;
   const send = window.fetch.bind(window);
   let previous = Promise.resolve();
-  // SillyTavern also answers "integrity" when something on the PC touches the chat file while
-  // it is being checked. Retry here, before SillyTavern sees it and shows its warning. The request
-  // is resent unchanged, so a chat whose ID really differs is still rejected.
-  const sendSave = async (input, init) => {
-    for (let attempt = 1; ; attempt++) {
-      const response = await send(input, init);
-      if (response.status !== 400 || attempt >= SAVE_ATTEMPTS || typeof input !== 'string') return response;
-      const reason = await response.clone().json().then((body) => body?.error, () => null);
-      if (reason !== 'integrity') return response;
-      console.warn(`[${MODULE_NAME}] Chat save failed the integrity check; retrying (${attempt}).`);
-      await delay(1000 * attempt);
-    }
-  };
   window.fetch = (input, init) => {
     const url = typeof input === 'string' ? input : input?.url ?? String(input);
     if (!/\/api\/chats\/(group\/)?save$/.test(url)) return send(input, init);
     const before = previous;
-    const turn = before.then(() => sendSave(input, init));
-    // A request that never answers must not hold up later saves for ever.
-    previous = new Promise((release) => {
-      let timer;
-      const done = () => { clearTimeout(timer); release(); };
-      turn.then(done, done);
-      before.then(() => { timer = setTimeout(release, 120_000); }); // starts with this request's turn
+    const check = checkpointRequests.get(init);
+    const stopWait = startTiming('chat_save_queue_wait');
+    let expired = false;
+    const turn = before.then(() => {
+      stopWait();
+      if (expired) return; // Never send a queued snapshot after the caller timed out.
+      check?.();
+      return timeOperation(check ? 'chat_save_http' : 'host_chat_save_http', () => send(input, init));
     });
-    return turn;
+    // Do not release the physical writer early: a late response can overwrite
+    // a newer checkpoint. Never swallow the original error for the caller.
+    previous = turn.then(() => {}, () => {});
+    let timer;
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        expired = true;
+        stopWait();
+        reject(Object.assign(new Error('Chat save timed out; its durable state is unconfirmed.'), {
+          code: 'SME_CHAT_SAVE_TIMEOUT', sme_origin: 'persistence', sme_failure_stage: 'chat_save',
+        }));
+      }, SAVE_DEADLINE_MS);
+    });
+    return Promise.race([turn, deadline]).finally(() => clearTimeout(timer));
   };
 }
 queueChatSaves();
@@ -235,28 +254,73 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function waitForHostChatSave() {
   const deadline = Date.now() + HOST_SAVE_WAIT_MS;
   while (hostScript.isChatSaving && Date.now() < deadline) await delay(100);
+  if (hostScript.isChatSaving) throw Object.assign(new Error('SillyTavern is still saving this chat.'), {
+    code: 'SME_CHAT_SAVE_LOCK_TIMEOUT', sme_origin: 'persistence',
+  });
 }
 
-async function saveGroupChatDirect(context) {
-  const group = context.groups?.find((entry) => entry.id === context.groupId);
-  if (!group?.chat_id) throw new Error('Cannot save group chat: the active group or chat ID was not found.');
-  await waitForHostChatSave();
-  // context.chat is SillyTavern's live array: never write another chat into this file.
-  if (hostScript.getCurrentChatId && hostScript.getCurrentChatId() !== context.chatId) {
-    throw new Error('Group chat save cancelled: a different chat is now open.');
+// ST 1.20 can skip saveChat() or consume a failed response after notifying
+// the user. A durable checkpoint requires a positive server acknowledgement.
+async function saveChatDirect(transaction) {
+  const { context } = transaction;
+  const group = context.groupId ? context.groups?.find((entry) => entry.id === context.groupId) : null;
+  const character = group ? null : hostScript.characters?.[context.characterId];
+  const chatId = context.chatId;
+  const changed = hostScript.watchChatLoads?.();
+  const check = () => {
+    if (transaction !== activeTransaction || transaction.state !== 'active'
+      || hostScript.isChatLoading || hostScript.chatLoadFailed || changed?.()
+      || (hostScript.getCurrentChatId && hostScript.getCurrentChatId() !== chatId)
+      || (context.groupId && group?.chat_id !== chatId)
+      || (character && (character.chat !== chatId || hostScript.this_chid !== context.characterId))) {
+      throw Object.assign(new Error('Chat save cancelled: the active chat changed or is not loaded.'), {
+        code: 'SME_CHAT_SAVE_CONTEXT_CHANGED', sme_origin: 'persistence',
+      });
+    }
+  };
+  check();
+  await timeOperation('host_save_lock_wait', waitForHostChatSave);
+  check();
+  if (!context.groupId && !hostScript.getCurrentChatId) return hostScript.saveChat();
+  if (!chatId || (!group && !character?.avatar)) throw new Error('Cannot save without an active chat identity.');
+  const url = group ? '/api/chats/group/save' : '/api/chats/save';
+  const header = { chat_metadata: { ...context.chatMetadata }, user_name: 'unused', character_name: 'unused' };
+  const target = group ? { id: chatId } : { ch_name: character.name, avatar_url: character.avatar, file_name: chatId };
+  const body = timeLocal(() => JSON.stringify({ ...target, chat: [header, ...(context.chat ?? [])],
+    force: false, new_chat: false }));
+  let request = { method: 'POST', headers: getRequestHeaders(), body };
+  if (hostScript.watchChatLoads && typeof window !== 'undefined') {
+    const { compressRequest } = await import('../../../../scripts/request-compression.js');
+    request = await timeOperation('chat_save_compression', () => compressRequest(request));
   }
-  const header = { chat_metadata: { ...(context.chatMetadata ?? {}) }, user_name: 'unused', character_name: 'unused' };
-  const response = await fetch('/api/chats/group/save', {
-    method: 'POST',
-    headers: getRequestHeaders(),
-    body: JSON.stringify({ id: group.chat_id, chat: [header, ...(context.chat ?? [])], force: false }),
-  });
-  if (response.ok) return;
-  let reason = null;
-  try { reason = (await response.json())?.error ?? null; } catch { /* no JSON body */ }
-  const error = makeSaveError(response, 'Group chat save');
-  if (reason) error.message += ` (${reason})`;
-  throw error;
+  checkpointRequests.set(request, check);
+  for (let attempt = 1; ; attempt++) {
+    check();
+    const response = await fetch(url, request);
+    check();
+    if (response.ok) {
+      if (hostScript.watchChatLoads && (await response.json())?.ok !== true) {
+        throw Object.assign(new Error('SillyTavern did not acknowledge the chat save.'), {
+          code: 'SME_CHAT_SAVE_NOT_ACKNOWLEDGED', sme_origin: 'persistence',
+        });
+      }
+      check();
+      return;
+    }
+    let reason = null;
+    try { reason = (await response.json())?.error ?? null; } catch { /* no JSON body */ }
+    if (response.status === 400 && reason === 'integrity' && attempt < SAVE_ATTEMPTS) {
+      await timeOperation('chat_save_retry_wait', () => delay(1000 * attempt));
+      continue;
+    }
+    const error = makeSaveError(response, group ? 'Group chat save' : 'Chat save');
+    if (reason === 'integrity') error.message += ' (integrity)';
+    throw error;
+  }
+}
+
+async function persistChat(transaction) {
+  await timeOperation('chat_save', () => saveChatDirect(transaction), transaction.timing);
 }
 
 /** Commits the staged metadata with errors propagated to the caller. */
@@ -274,10 +338,10 @@ export async function commitCatchUpTransaction(transaction) {
     if (transaction.metadataDirty) {
       assertSerializableDomain(transaction.context.chatMetadata?.[META_KEY] ?? {},
         transactionDataBoundary(metadataSnapshotPath));
-      if (transaction.context.groupId) await saveGroupChatDirect(transaction.context);
-      else { await waitForHostChatSave(); await saveChat(); }
+      await persistChat(transaction);
     }
     transaction.state = 'committed';
+    endTimingScope(transaction.timing);
     transaction.terminal_disposition = 'committed';
     transaction.settled_at = Date.now();
     activeTransaction = null;
@@ -329,15 +393,17 @@ export async function checkpointCatchUpTransaction(transaction) {
   try {
     // Validate and capture the next rollback boundary before any host write.
     // A JSON serializer can silently omit invalid values such as undefined.
-    const metadataBefore = cloneTransactionData(
-      transaction.context.chatMetadata?.[META_KEY] ?? {}, metadataSnapshotPath);
-    const settingsBefore = cloneTransactionData(
-      extension_settings[MODULE_NAME] ?? {}, settingsSnapshotPath);
-    saveSettingsDebounced();
-    saveSettingsDebounced.flush?.();
+    const metadataBefore = timeLocal(() => cloneTransactionData(
+      transaction.context.chatMetadata?.[META_KEY] ?? {}, metadataSnapshotPath));
+    const settingsBefore = timeLocal(() => cloneTransactionData(
+      extension_settings[MODULE_NAME] ?? {}, settingsSnapshotPath));
+    // Chat-only transitions must not schedule a second, unrelated settings write.
+    if (timeLocal(() => JSON.stringify(settingsBefore) !== JSON.stringify(transaction.settingsBefore))) {
+      saveSettingsDebounced();
+      saveSettingsDebounced.flush?.();
+    }
     if (transaction.metadataDirty) {
-      if (transaction.context.groupId) await saveGroupChatDirect(transaction.context);
-      else { await waitForHostChatSave(); await saveChat(); }
+      await persistChat(transaction);
     }
     transaction.metadataBefore = metadataBefore;
     transaction.settingsBefore = settingsBefore;

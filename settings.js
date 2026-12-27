@@ -157,6 +157,7 @@ import { commitMemorizeUnitOfWork, markMemorizeRecordsApplied,
   prepareMemorizeUnitOfWork } from './memorize-unit-of-work.js';
 import { projectMemorizeKernelDiagnostics } from './memorize-diagnostic-observer.js';
 import { selectDiagnosticsProjection, selectRecoveryPresentation, selectRunOutcomePresentation } from './memorize-projections.js';
+import { getMemorizeTiming, timeLocal } from './memorize-timing.js';
 import { commitMemorizeDiagnostics } from './memorize-diagnostic-publication.js';
 import { createMemorizeDiagnosticsDownload } from './memorize-diagnostics-download.js';
 import {
@@ -304,8 +305,8 @@ import {
 } from './shortterm-recovery-utils.js';
 
 const SME_BUILD_IDENTITY = Object.freeze({
-  extension_version: '0.9.120',
-  build_fingerprint: 'sme-v0.9.120-provider-refusal-owner-review-r1',
+  extension_version: '0.9.121',
+  build_fingerprint: 'sme-v0.9.121-checkpoint-timing-r1',
   recovery_schema_version: SHORTTERM_RECOVERY_SCHEMA_VERSION,
   loaded_module_schema_versions: Object.freeze({
     shortterm_recovery: SHORTTERM_RECOVERY_SCHEMA_VERSION,
@@ -2898,6 +2899,7 @@ export function bindSettingsUI(ctrl) {
   const getExportableDiagnostics = () => {
     const metadata = getContext().chatMetadata?.[META_KEY] ?? {};
     const activeRunId = metadata.catch_up_checkpoint?.run_id ?? null;
+    const timing = getMemorizeTiming(activeRunId ?? metadata.last_catchup_run_id);
     const sessionReportRunId = latestExportDiagnostics?.logical_run_identity?.logical_run_id
       ?? latestExportDiagnostics?.export_identity?.logical_run_id ?? null;
     // If the final host save failed, the previous persisted report is not
@@ -2934,6 +2936,7 @@ export function bindSettingsUI(ctrl) {
       // Keep live, incremental health alongside an existing historical report.
       // This clone makes the export path strictly read-only.
       return selectDiagnosticsProjection({ completedRun, current: {
+        ...(timing ? { memorize_timing: timing } : {}),
         build_identity: SME_BUILD_IDENTITY,
         compaction_request_audit: completedRun.compaction_request_audit
           ? reconcileShortTermSegmentLedger(completedRun.compaction_request_audit) : null,
@@ -2958,6 +2961,7 @@ export function bindSettingsUI(ctrl) {
     const freshStartAudit = metadata.fresh_start_postcondition_audit ?? null;
     const manualIdempotence = metadata.developer_idempotence_check ?? null;
     return selectDiagnosticsProjection({ createdAt: Date.now(), current: {
+      memorize_timing: timing,
       build_identity: SME_BUILD_IDENTITY,
       fresh_start_postcondition_audit: freshStartAudit,
       manual_idempotence: manualIdempotence,
@@ -6029,13 +6033,13 @@ export function bindSettingsUI(ctrl) {
         const completedOverflowChildren = getCompletedRecoveryChildKeys(
           checkpoint.run_manifest.obligation_ledger);
         const runLeasedPersistence = async (callbackType, mutation, detail = {}) => {
-          const moduleMetadataBefore = cloneSerializableDomain(
+          const moduleMetadataBefore = timeLocal(() => cloneSerializableDomain(
             catchUpContext.chatMetadata?.[META_KEY] ?? {}, {
               path: '$.leased_persistence.before',
               stage: 'leased_persistence_precondition',
               operation_type: callbackType,
               obligation_id: detail.obligation_id ?? controllerRuntime.obligation_id,
-            });
+            }));
           const lease = createCatchUpTransactionLease(chunkTransaction, {
             callback_type: callbackType,
             obligation_id: detail.obligation_id ?? controllerRuntime.obligation_id,
@@ -6055,7 +6059,7 @@ export function bindSettingsUI(ctrl) {
               }
               await saveChatMetadata(catchUpContext);
               return value;
-            });
+            }, detail.progress_phase);
           } catch (error) {
             if (chunkTransaction.checkpoint_failure) throw chunkTransaction.checkpoint_failure;
             // The storage transaction may already have restored its last
@@ -6115,7 +6119,8 @@ export function bindSettingsUI(ctrl) {
               checkpoint.updated_at = Date.now();
             }
             return receiptResult;
-          }, { obligation_id: detail.obligation_id, provider_attempt_id: detail.attempt_id });
+          }, { obligation_id: detail.obligation_id, provider_attempt_id: detail.attempt_id,
+            progress_phase: detail.phase });
           return leaseResult.allowed ? receiptResult : {
             status: 'rejected', reason_code: leaseResult.reason_code,
           };
@@ -6243,7 +6248,8 @@ export function bindSettingsUI(ctrl) {
           return runLeasedPersistence('provider_await_point', () => {
             updateMemorizeControllerHeartbeat(checkpoint, controllerRuntime, heartbeatPatch);
             checkpoint.updated_at = Date.now();
-          }, { provider_attempt_id: heartbeatPatch.active_provider_attempt_id });
+          }, { provider_attempt_id: heartbeatPatch.active_provider_attempt_id,
+            progress_phase: heartbeatPatch.await_point });
         };
         const applyAuthoritativeLifecycleEvent = async (event) => {
           let lifecycleResult = null;
@@ -9443,6 +9449,7 @@ export function bindSettingsUI(ctrl) {
       restoredProfiles.accounting_validation = validateProfileCompletionAccounting(restoredProfiles.terminal_accounting);
       const diagnostics = {
         version: 2,
+        memorize_timing: getMemorizeTiming(catchUpRunId),
         created_at: Date.now(),
         build_identity: SME_BUILD_IDENTITY,
         status: projectedStatus,

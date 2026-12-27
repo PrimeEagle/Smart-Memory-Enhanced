@@ -198,6 +198,7 @@ export function publishMemorizeDiagnostics(execution, { current = {}, createdAt 
     run_status: runStatus,
     diagnostic_observer_failure: publication.failure,
     build_identity: execution.build_identity ?? current.build_identity,
+    memorize_timing: report.memorize_timing,
     controller_exit: execution.controller_exit ?? execution.authoritative_obligation_ledger?.last_controller_exit,
     root_error: execution.root_error ?? (!execution.controller_exit
       && !execution.authoritative_obligation_ledger?.last_controller_exit ? execution.error_details?.[0] : null),

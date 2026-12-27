@@ -285,6 +285,7 @@ export function createCompactFailureDiagnostics(current = {}, createdAt = Date.n
     diagnostics_degraded: Boolean(current.diagnostic_observer_failure),
     diagnostic_observer_failure: current.diagnostic_observer_failure ?? null,
     build_identity: nullable(current.build_identity),
+    ...(current.memorize_timing ? { memorize_timing: current.memorize_timing } : {}),
     logical_run_identity: {
       logical_run_id: nullable(recovery.logical_run?.logical_run_id
         ?? recovery.logical_run_id ?? current.provider_attempt_audit?.run_id),

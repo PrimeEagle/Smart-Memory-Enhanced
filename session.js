@@ -48,6 +48,7 @@ import { generateMemoryExtract, getMemoryProviderCapabilities, getMemoryRequestB
 import { applyPromptOverride, PROMPT_TASKS } from './prompt-config.js';
 import { getContext, extension_settings } from '../../../extensions.js';
 import { saveChatMetadata } from './catchup-transaction.js';
+import { timeLocal } from './memorize-timing.js';
 import { annotatePreTransmissionFailure, classifyProviderTransportFailure } from './provider-dispatch-boundary.js';
 import { cloneSerializableDomain } from './serializable-domain.js';
 import { assertCurrentMemoryRecord } from './memory-store-schema.js';
@@ -1172,13 +1173,13 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
       smLog('[Smart Memory Enhanced] Session extraction response:', response);
       healthUpdate({ response_received: true, parser_outcome: 'not_started' });
     }
-    const singleSourceResult = singleSourcePlan ? parseSingleSourceUnitResponse(response, {
+    const singleSourceResult = singleSourcePlan ? timeLocal(() => parseSingleSourceUnitResponse(response, {
       tier: 'session', parse: parseSessionOutput, implicitCitation: true,
-    }) : null;
+    })) : null;
     const primaryStructuredResult = singleSourceResult ?? (!recoveryOnlyMode
       && primaryProviderRequest.protocol !== 'tagged_lines_v1'
-      ? parseStructuredMemoryResponse(response, { tier: 'session', parse: parseSessionOutput,
-        sourceMessageCount: sourceMessages.length })
+      ? timeLocal(() => parseStructuredMemoryResponse(response, { tier: 'session', parse: parseSessionOutput,
+        sourceMessageCount: sourceMessages.length }))
       : null);
     if (singleSourceResult && !singleSourceResult.accepted) {
       const reason = 'single_source_contract_invalid';
@@ -1276,7 +1277,7 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
     // A recovery-only Resume has no parent response to parse. The bounded
     // scheduler below creates and registers each exact recovery attempt before
     // its provider call instead of fabricating a null-attempt response.
-    let parsedCandidates = recoveryOnlyMode ? [] : parseSessionOutput(response);
+    let parsedCandidates = recoveryOnlyMode ? [] : timeLocal(() => parseSessionOutput(response));
     if (!recoveryOnlyMode && primaryStructuredResult?.accepted) {
       parsedCandidates = primaryStructuredResult.records;
     }

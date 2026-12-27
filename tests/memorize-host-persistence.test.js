@@ -23,7 +23,8 @@ import { rebuildMemorizeManifestProjection, selectMemorizeSourceTierWork,
 import { createMemorizeExecutionContext } from '../memorize-execution-context.js';
 import { createRuntimeEffectExecutor } from '../runtime-effect-executor.js';
 import { createLongtermOwnerEffectExecutor, createLongtermOwnerPersistencePlan } from '../longterm-owner-persistence.js';
-import { createMemorizeExecutionAggregate } from '../memorize-execution-kernel.js';
+import { createMemorizeExecutionAggregate, recordMemorizeActionReceipt } from '../memorize-execution-kernel.js';
+import { getMemorizeTiming } from '../memorize-timing.js';
 import { prepareMemorizeUnitOfWork, markMemorizeRecordsApplied, commitMemorizeUnitOfWork } from '../memorize-unit-of-work.js';
 import { settleMemorizeTransactionCheckpoint } from '../memorize-transaction-settlement.js';
 import { runSessionActionController } from '../session-action-controller.js';
@@ -219,6 +220,17 @@ const hooks = registerHooks({
          export const getEmbeddingBatch = async () => new Map();
          export const cosineSimilarity = () => 0;`);
     }
+    if (context.parentURL === transactionUrl + '?host120') {
+      if (specifier === '../../../../script.js') return stub(`
+        export const getRequestHeaders = () => ({}), saveSettingsDebounced = () => globalThis.smeHost120.settingsWrites++;
+        export const this_chid = 0, characters = [{ name: 'Test', avatar: 'test.png', chat: 'chat' }];
+        export const getCurrentChatId = () => globalThis.smeHost120.chatId;
+        export const watchChatLoads = () => { const epoch = globalThis.smeHost120.epoch;
+          return () => globalThis.smeHost120.epoch !== epoch; };`);
+      if (specifier === '../../../../scripts/request-compression.js') return stub(`
+        export const compressRequest = async (request) => ({ ...request, body: new TextEncoder().encode(request.body) });`);
+      if (specifier === '../../../extensions.js') return stub(`export const extension_settings = { "${MODULE_NAME}": {} };`);
+    }
     if (context.parentURL === transactionUrl) {
       if (specifier === '../../../../script.js') {
         return { shortCircuit: true, url: 'data:text/javascript,export const getRequestHeaders = () => ({}), saveSettingsDebounced = () => {}, saveChat = () => globalThis.smeTestSaveChat()' };
@@ -241,6 +253,10 @@ const { extractSessionMemories } = await import(sessionRuntimeUrl);
 const { runCompaction } = await import(compactionRuntimeUrl);
 const { detectSceneBreakAIBatch } = await import(scenesRuntimeUrl);
 const { saveCharacterEntityRegistry, loadCharacterEntityRegistry } = await import(registryRuntimeUrl);
+const testWindow = { fetch: (...args) => globalThis.smeHost120.fetch(...args) };
+globalThis.window = testWindow;
+const host120 = await import(transactionUrl + '?host120');
+delete globalThis.window;
 const boundedTransportSettings = { source: 'main', provider_request_delay_ms: -1 };
 globalThis.smeTestBoundedTransportSettings = { [MODULE_NAME]: boundedTransportSettings };
 const { generateMemorySummarize, generateMemoryExtract, retryTransientMemoryOperation } = await import(memoryTransportUrl);
@@ -288,8 +304,177 @@ test('HTTP refusals inside generic provider wrappers do not enter transport back
     assert.equal(calls, 1);
   }
 });
-hooks.deregister();
+// Keep the host loader registered until the lazy compression import completes.
+test.after(() => hooks.deregister());
 delete globalThis.smeTestBoundedTransportSettings;
+
+test('ST 1.20 checkpoints require acknowledgement and cannot cross a chat reload', async () => {
+  const state = globalThis.smeHost120 = { chatId: 'chat', epoch: 0, settingsWrites: 0 };
+  const originalFetch = globalThis.fetch;
+  globalThis.window = testWindow;
+  globalThis.fetch = testWindow.fetch;
+  try {
+    for (const group of [true, false]) {
+      for (const outcome of ['ok', 'unacknowledged', 'reloaded']) {
+        const runId = `save-${group}-${outcome}`;
+        const context = { chatId: 'chat', characterId: 0, groupId: group ? 'group' : null,
+          groups: [{ id: 'group', chat_id: 'chat' }], chat: [],
+          chatMetadata: { [META_KEY]: { offset: 0 } } };
+        const tx = host120.beginCatchUpTransaction(context, { logical_run_id: runId });
+        let writes = 0;
+        state.fetch = async (url, request) => {
+          writes++;
+          assert.equal(url, group ? '/api/chats/group/save' : '/api/chats/save');
+          assert.ok(request.body instanceof Uint8Array);
+          const payload = JSON.parse(new TextDecoder().decode(request.body));
+          assert.equal(payload.force, false);
+          assert.equal(payload.new_chat, false);
+          assert.equal(payload.id ?? payload.file_name, 'chat');
+          if (outcome === 'reloaded') state.epoch++;
+          return Response.json({ ok: outcome !== 'unacknowledged' });
+        };
+        try {
+          const result = host120.mutateAndCheckpointCatchUpTransaction(tx,
+            host120.createCatchUpTransactionLease(tx), async () => {
+              context.chatMetadata[META_KEY].offset = 10;
+              await host120.saveChatMetadata(context);
+            });
+          if (outcome === 'ok') {
+            await result;
+            assert.equal(tx.durableCheckpointCount, 1);
+          } else {
+            await assert.rejects(result, { code: outcome === 'reloaded'
+              ? 'SME_CHAT_SAVE_CONTEXT_CHANGED' : 'SME_CHAT_SAVE_NOT_ACKNOWLEDGED' });
+            assert.equal(tx.durableCheckpointCount, 0);
+            assert.equal(context.chatMetadata[META_KEY].offset, 0);
+          }
+          assert.equal(writes, 1);
+          assert.equal(getMemorizeTiming(runId).totals.chat_save.count, 1);
+          assert.equal(getMemorizeTiming(runId).totals.chat_save_http.count, 1);
+          assert.equal(getMemorizeTiming(runId).totals.chat_save_queue_wait.count, 1);
+          assert.equal(state.settingsWrites, 0);
+        } finally { host120.rollbackCatchUpTransaction(tx); }
+      }
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    delete globalThis.window;
+    delete globalThis.smeHost120;
+  }
+});
+
+test('live diagnostics separate provider queue time and local processing without exposing request data', async () => {
+  const context = { chatId: 'timing-chat', chatMetadata: { [META_KEY]: {} } };
+  const tx = beginCatchUpTransaction(context, { logical_run_id: 'timing-test' });
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let calls = 0;
+  globalThis.smeTestBoundedHostCall = async () => {
+    if (++calls === 1) await gate;
+    return 'Private response';
+  };
+  try {
+    const first = generateMemoryExtract('Private first prompt');
+    const second = generateMemoryExtract('Private second prompt');
+    const active = getMemorizeTiming('timing-test');
+    assert.ok(active.in_progress.some((span) => span.category === 'provider_queue_wait'));
+    assert.ok(active.in_progress.some((span) => span.category === 'provider_operation'));
+    release();
+    await Promise.all([first, second]);
+    const timing = getMemorizeTiming('timing-test');
+    assert.equal(timing.totals.provider_queue_wait.count, 2);
+    assert.equal(timing.totals.provider_operation.count, 2);
+    assert.deepEqual(timing.in_progress, []);
+    const compact = selectDiagnosticsProjection({ current: {
+      catch_up_recovery: { available: true }, memorize_timing: timing,
+    } });
+    assert.deepEqual(compact.memorize_timing, timing);
+    assert.doesNotMatch(JSON.stringify(compact.memorize_timing), /Private|timing-chat/);
+    compact.memorize_timing.recent.length = 0;
+    assert.ok(getMemorizeTiming('timing-test').recent.length > 0);
+    assert.equal(getMemorizeTiming('another-run'), null);
+  } finally {
+    release();
+    rollbackCatchUpTransaction(tx);
+    delete globalThis.smeTestBoundedHostCall;
+  }
+});
+
+test('a host save holds the writer slot and a queued checkpoint rechecks chat identity before sending', async () => {
+  const originalFetch = globalThis.fetch;
+  const state = globalThis.smeHost120 = { chatId: 'chat', epoch: 0 };
+  globalThis.window = testWindow;
+  globalThis.fetch = testWindow.fetch;
+  const context = { chatId: 'chat', characterId: 0, chat: [], chatMetadata: { [META_KEY]: { offset: 0 } } };
+  const tx = host120.beginCatchUpTransaction(context, { logical_run_id: 'queued-save' });
+  let finishHost;
+  let writes = 0;
+  state.fetch = () => {
+    writes++;
+    return new Promise((resolve) => { finishHost = resolve; });
+  };
+  try {
+    const native = fetch('/api/chats/save', { body: 'host' });
+    context.chatMetadata[META_KEY].offset = 10;
+    await host120.saveChatMetadata(context);
+    const saving = host120.commitCatchUpTransaction(tx);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(writes, 1);
+    assert.ok(getMemorizeTiming('queued-save').in_progress.some((item) => item.category === 'chat_save_queue_wait'));
+    state.epoch++;
+    finishHost(Response.json({ ok: true }));
+    await native;
+    await assert.rejects(saving, { code: 'SME_CHAT_SAVE_CONTEXT_CHANGED' });
+    assert.equal(writes, 1);
+    assert.equal(context.chatMetadata[META_KEY].offset, 0);
+  } finally {
+    finishHost?.(Response.json({ ok: true }));
+    host120.rollbackCatchUpTransaction(tx);
+    globalThis.fetch = originalFetch;
+    delete globalThis.window;
+    delete globalThis.smeHost120;
+  }
+});
+
+test('an expired checkpoint cannot overtake a slow host write or dispatch later', async (t) => {
+  const originalFetch = globalThis.fetch;
+  const state = globalThis.smeHost120 = { chatId: 'chat', epoch: 0 };
+  globalThis.window = testWindow;
+  globalThis.fetch = testWindow.fetch;
+  const context = { chatId: 'chat', characterId: 0, chat: [], chatMetadata: { [META_KEY]: { offset: 0 } } };
+  const tx = host120.beginCatchUpTransaction(context, { logical_run_id: 'expired-save' });
+  let finishHost;
+  let writes = 0;
+  state.fetch = () => {
+    writes++;
+    return new Promise((resolve) => { finishHost = resolve; });
+  };
+  try {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const host = fetch('/api/chats/save', { body: 'host' });
+    await new Promise((resolve) => setImmediate(resolve));
+    t.mock.timers.tick(1);
+    context.chatMetadata[META_KEY].offset = 10;
+    await host120.saveChatMetadata(context);
+    const saving = host120.commitCatchUpTransaction(tx);
+    await new Promise((resolve) => setImmediate(resolve));
+    // Both callers time out, but the physical writer remains occupied.
+    const hostTimeout = assert.rejects(host, { code: 'SME_CHAT_SAVE_TIMEOUT' });
+    t.mock.timers.tick(120000);
+    await hostTimeout;
+    await assert.rejects(saving, { code: 'SME_CHAT_SAVE_TIMEOUT' });
+    assert.equal(context.chatMetadata[META_KEY].offset, 0);
+    finishHost(Response.json({ ok: true }));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(writes, 1);
+  } finally {
+    finishHost?.(Response.json({ ok: true }));
+    host120.rollbackCatchUpTransaction(tx);
+    globalThis.fetch = originalFetch;
+    delete globalThis.window;
+    delete globalThis.smeHost120;
+  }
+});
 
 test('production summary transport preserves an explicitly bounded prompt on Main and WebLLM', async () => {
   const calls = [];
@@ -1008,7 +1193,7 @@ for (const boundary of ['checkpoint', 'commit']) {
   });
 }
 
-for (const mode of ['no-update', 'record', 'receipt-failure', 'transport-failure', 'transport-refusal', 'internal-session-retry',
+for (const mode of ['no-update', 'coalesced-progress', 'coalesced-dispatch-failure', 'record', 'receipt-failure', 'transport-failure', 'transport-refusal', 'internal-session-retry',
   'session-refusal', 'internal-session-retry-refusal', 'owner-dispute-resume',
   'internal-session-retry-invalid-json-citations', 'journal-reconciliation',
   'journal-reconciliation-verifier-duplicate',
@@ -1086,6 +1271,10 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
     const body = JSON.parse(request.body);
     assert.equal(body.id, context.chatId);
     const proposed = body.chat[0].chat_metadata[META_KEY];
+    if (mode === 'coalesced-dispatch-failure' && Object.values(proposed.ledger.obligations)
+      .some((leaf) => leaf.current_state === 'provider_running')) {
+      return { ok: false, status: 500, headers: new Headers() };
+    }
     const acceptingSessionReply = Object.values(proposed.ledger.obligations)
       .find((leaf) => leaf.tier === 'session' && leaf.current_state === 'provider_response_received');
     if (acceptingSessionReply) {
@@ -1099,13 +1288,14 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
     saved = proposed;
     return { ok: true };
   };
-  let transaction = beginCatchUpTransaction(context);
-  const persist = (mutate) => mutateAndCheckpointCatchUpTransaction(transaction,
-    createCatchUpTransactionLease(transaction), async () => {
+  const coalesced = mode.startsWith('coalesced-');
+  let transaction = beginCatchUpTransaction(context, coalesced ? { logical_run_id: mode } : {});
+  const persist = (mutate, callback_type, phase) => mutateAndCheckpointCatchUpTransaction(transaction,
+    createCatchUpTransactionLease(transaction, { callback_type }), async () => {
       const result = mutate();
       await saveChatMetadata(context);
       return result;
-    });
+    }, phase);
   const failure = new Error('scripted local receipt failure');
   const splitWriteFailure = new Error('scripted interruption before publishing Session child obligations');
   let calls = 0;
@@ -1148,7 +1338,13 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
           return applyMemorizeLifecycleEvent(metadata.ledger, { ...transition, logical_run_id }, transition);
         })).value,
         get_canonical_obligation: (id) => metadata.ledger.obligations[id],
-        action_receipt: async ({ phase }) => {
+        action_receipt: async (detail) => {
+          const { phase } = detail;
+          if (coalesced) return (await persist(() => {
+            const result = recordMemorizeActionReceipt(metadata.ledger, detail);
+            metadata.ledger = result.aggregate;
+            return result;
+          }, 'memorize_action_receipt', phase)).value;
           if (rejectReceipt && phase === 'provider_response_received') throw failure;
           if (injectResponseBoundary && mode === 'response-saved-interruption'
             && phase === 'provider_response_received'
@@ -1159,7 +1355,10 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
           }
           return { status: 'applied' };
         },
-        provider_await_point: async () => {},
+        provider_await_point: async (detail) => {
+          if (coalesced) await persist(() => { metadata.await_point = detail.await_point; },
+            'provider_await_point', detail.await_point);
+        },
         provider_completion_journal_updated: () => persist(() => null),
         provider_completion_command: async (command) => {
           assert.equal(rejectReceipt, false, 'receipt failure must stop downstream completion');
@@ -1428,13 +1627,30 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
           return calls === 1 ? 'malformed multi-owner reply' : didReply;
         }
         assert.equal(Object.values(saved.ledger.obligations)[0].current_state, 'provider_running');
+        if (coalesced) {
+          assert.equal(saved.await_point, 'provider_request');
+          assert.deepEqual(saved.ledger.execution_kernel.action_receipts.map((r) => r.phase),
+            ['action_selected', 'action_started', 'provider_attempt_registered', 'provider_request_started']);
+          const timing = getMemorizeTiming(mode);
+          assert.equal(timing.staged_progress_updates, 5);
+          assert.equal(timing.totals.chat_save.count, 3);
+          assert.ok(timing.totals.local_processing.count > 0);
+          assert.equal(transaction.durableCheckpointCount, 3);
+        }
         assert.equal(saved.live_memory_health.provider_attempt_audit.recent_attempts[0].transmission_started, true);
         if (rejectTransport && calls === 1) throw Object.assign(new Error('private provider body'), { status: refusal ? 403 : 503 });
         return didReply;
       },
     });
     const run = runLongterm();
-    if (rejectReceipt) {
+    if (mode === 'coalesced-dispatch-failure') {
+      await assert.rejects(run, { code: 'SME_CHAT_SAVE_HTTP_ERROR' });
+      assert.equal(calls, 0);
+      assert.equal(Object.values(saved.ledger.obligations)[0].current_state, 'provider_registered');
+      assert.equal(saved.live_memory_health.provider_attempt_audit.recent_attempts[0].transmission_started, false);
+      assert.deepEqual(context.chatMetadata[META_KEY], saved);
+      return;
+    } else if (rejectReceipt) {
       await assert.rejects(run, (error) => error === failure && error.sme_origin !== 'provider_transport');
     } else if (rejectTransport) {
       await assert.rejects(run, (error) => error.status === (refusal ? 403 : 503));

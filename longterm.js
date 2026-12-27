@@ -60,6 +60,7 @@ import { applyPromptOverride, PROMPT_TASKS } from './prompt-config.js';
 import { getContext, extension_settings } from '../../../extensions.js';
 import { saveChatMetadata } from './catchup-transaction.js';
 import { annotatePreTransmissionFailure, classifyProviderTransportFailure } from './provider-dispatch-boundary.js';
+import { timeLocal } from './memorize-timing.js';
 import { cloneSerializableDomain } from './serializable-domain.js';
 import { assertCurrentMemoryRecord } from './memory-store-schema.js';
 import { assignCandidateIdentity, candidateIdentityOf } from './candidate-identity.js';
@@ -1660,8 +1661,8 @@ export async function extractAndStoreMemories(characterName, recentMessages, sta
     }
     const primaryStructuredResult = !recoveryOnlyMode
       && primaryProviderRequest.protocol !== 'tagged_lines_v1'
-      ? parseStructuredMemoryResponse(response, { tier: 'longterm', parse: parseExtractionOutput,
-        sourceMessageCount: sourceMessages.length })
+      ? timeLocal(() => parseStructuredMemoryResponse(response, { tier: 'longterm', parse: parseExtractionOutput,
+        sourceMessageCount: sourceMessages.length }))
       : null;
     if (!recoveryOnlyMode && (String(response ?? '').trim().toUpperCase() === 'NONE'
       || primaryStructuredResult?.explicit_none === true)) {

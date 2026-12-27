@@ -46,8 +46,8 @@ test('chat-save failures: catch-up persistence is staged and rolls back failed c
   const settings = read('settings.js');
   assert.match(source, /metadataDirty: false/);
   assert.match(source, /activeTransaction\.metadataDirty = true/);
-  assert.match(source, /await saveGroupChatDirect\(transaction\.context\)/);
-  assert.match(source, /await saveChat\(\)/);
+  assert.match(source, /await persistChat\(transaction\)/);
+  assert.match(source, /'\/api\/chats\/group\/save' : '\/api\/chats\/save'/);
   assert.match(source, /rollbackCatchUpTransaction\(transaction\)/);
   assert.match(longterm, /await saveChatMetadata\(context\)/);
   assert.match(graph, /executeFeaturePersistence/);

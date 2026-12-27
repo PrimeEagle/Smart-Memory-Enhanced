@@ -54,6 +54,7 @@ import { classifyOpenAiResponseEnvelope } from './provider-response-utils.js';
 import { providerTransportStatus as providerErrorStatus, providerRequiresIntervention } from './provider-dispatch-boundary.js';
 import { cloneSerializableDomain } from './serializable-domain.js';
 import { createMemoryRequestQueue, MEMORY_REQUEST_PAUSED } from './memorize-stop-control.js';
+import { startTiming, timeOperation } from './memorize-timing.js';
 import {
   inspectOpenAiSsePayload,
   summarizeOpenAiStreamEvents,
@@ -114,7 +115,11 @@ function providerSettings() {
 }
 
 function queueMemoryRequest(run) {
-  return requestQueue.enqueue(run);
+  const finishWait = startTiming('provider_queue_wait');
+  return requestQueue.enqueue(() => {
+    finishWait();
+    return run();
+  }).finally(finishWait);
 }
 
 function currentMemoryRequestCallback(callback) {
@@ -189,9 +194,9 @@ export async function retryTransientMemoryOperation(run, { interruptible = false
   for (let attempt = 0; ; attempt++) {
     try {
       if (cancellationEpoch !== memoryCancellationEpoch) return '';
-      const result = await run();
+      const result = await timeOperation('provider_operation', run);
       if (cancellationEpoch !== memoryCancellationEpoch) return '';
-      if (delayMs) await sleep(delayMs, interruptible);
+      if (delayMs) await timeOperation('provider_delay', () => sleep(delayMs, interruptible));
       if (cancellationEpoch !== memoryCancellationEpoch) return '';
       return result;
     } catch (err) {
@@ -199,7 +204,7 @@ export async function retryTransientMemoryOperation(run, { interruptible = false
       if (!isTransientProviderError(err) || attempt >= maxRetries) throw err;
       const backoff = Math.max(retryAfterMs(err.retryAfter), 10000 * 2 ** attempt);
       retryListeners.forEach((listener) => listener({ attempt: attempt + 1, delayMs: backoff, error: err }));
-      await sleep(backoff, interruptible);
+      await timeOperation('provider_retry_backoff', () => sleep(backoff, interruptible));
     }
   }
 }

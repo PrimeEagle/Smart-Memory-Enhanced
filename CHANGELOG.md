@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.121] - 2026-12-27
+
+- Memorize Chat combines preparation updates with the next required checkpoint. The Long-Term integration test now reaches provider dispatch with three durable writes instead of eight. Registration, dispatch, response retention and verified writes retain their recovery safeguards.
+- Diagnostics now include `memorize_timing` for the current browser page, covering chat saves, queue waits, local processing, provider calls and retry delays. Some timings overlap.
+- SillyTavern 1.20.1 group and individual chat checkpoints require server acknowledgment and check for chat switches or reloads. Timed-out queued saves cannot run later or overtake a pending write.
+- Chat-only checkpoints no longer schedule unchanged settings saves. Added integration tests for failed dispatch checkpoints, save timeouts, chat reloads and timing exports.
+
 ## [0.9.120] - 2026-12-27
 
 - Memorize Chat stops after the first HTTP 403 or other non-retryable provider refusal. It preserves committed work and blocks repeat requests, including automatic Resume after reload. Transient failures retain their retry limits.
