@@ -4,6 +4,8 @@
  * metadata changed instead of saving intermediate, half-processed state.
  */
 import { getRequestHeaders, saveChat, saveSettingsDebounced } from '../../../../script.js';
+// Namespace import: reads SillyTavern's live save flag and current chat.
+import * as hostScript from '../../../../script.js';
 import { extension_settings } from '../../../extensions.js';
 import { MODULE_NAME, META_KEY } from './constants.js';
 import { createTransactionLease, inspectTransactionLease } from './catchup-transaction-lease.js';
@@ -185,16 +187,76 @@ function makeSaveError(response, label) {
   return error;
 }
 
+const SAVE_ATTEMPTS = 4;
+
+/**
+ * SillyTavern rejects a chat save if the file changes while it is being checked, and its own
+ * saves do not wait for ours. Make every chat save from this page take its turn.
+ */
+function queueChatSaves() {
+  if (typeof window === 'undefined' || typeof window.fetch !== 'function' || window.smeChatSavesQueued) return;
+  window.smeChatSavesQueued = true;
+  const send = window.fetch.bind(window);
+  let previous = Promise.resolve();
+  // SillyTavern also answers "integrity" when something on the PC touches the chat file while
+  // it is being checked. Retry here, before SillyTavern sees it and shows its warning. The request
+  // is resent unchanged, so a chat whose ID really differs is still rejected.
+  const sendSave = async (input, init) => {
+    for (let attempt = 1; ; attempt++) {
+      const response = await send(input, init);
+      if (response.status !== 400 || attempt >= SAVE_ATTEMPTS || typeof input !== 'string') return response;
+      const reason = await response.clone().json().then((body) => body?.error, () => null);
+      if (reason !== 'integrity') return response;
+      console.warn(`[${MODULE_NAME}] Chat save failed the integrity check; retrying (${attempt}).`);
+      await delay(1000 * attempt);
+    }
+  };
+  window.fetch = (input, init) => {
+    const url = typeof input === 'string' ? input : input?.url ?? String(input);
+    if (!/\/api\/chats\/(group\/)?save$/.test(url)) return send(input, init);
+    const before = previous;
+    const turn = before.then(() => sendSave(input, init));
+    // A request that never answers must not hold up later saves for ever.
+    previous = new Promise((release) => {
+      let timer;
+      const done = () => { clearTimeout(timer); release(); };
+      turn.then(done, done);
+      before.then(() => { timer = setTimeout(release, 120_000); }); // starts with this request's turn
+    });
+    return turn;
+  };
+}
+queueChatSaves();
+
+const HOST_SAVE_WAIT_MS = 60_000;
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Writing while SillyTavern is writing the same file fails its integrity check. */
+async function waitForHostChatSave() {
+  const deadline = Date.now() + HOST_SAVE_WAIT_MS;
+  while (hostScript.isChatSaving && Date.now() < deadline) await delay(100);
+}
+
 async function saveGroupChatDirect(context) {
   const group = context.groups?.find((entry) => entry.id === context.groupId);
   if (!group?.chat_id) throw new Error('Cannot save group chat: the active group or chat ID was not found.');
+  await waitForHostChatSave();
+  // context.chat is SillyTavern's live array: never write another chat into this file.
+  if (hostScript.getCurrentChatId && hostScript.getCurrentChatId() !== context.chatId) {
+    throw new Error('Group chat save cancelled: a different chat is now open.');
+  }
   const header = { chat_metadata: { ...(context.chatMetadata ?? {}) }, user_name: 'unused', character_name: 'unused' };
   const response = await fetch('/api/chats/group/save', {
     method: 'POST',
     headers: getRequestHeaders(),
     body: JSON.stringify({ id: group.chat_id, chat: [header, ...(context.chat ?? [])], force: false }),
   });
-  if (!response.ok) throw makeSaveError(response, 'Group chat save');
+  if (response.ok) return;
+  let reason = null;
+  try { reason = (await response.json())?.error ?? null; } catch { /* no JSON body */ }
+  const error = makeSaveError(response, 'Group chat save');
+  if (reason) error.message += ` (${reason})`;
+  throw error;
 }
 
 /** Commits the staged metadata with errors propagated to the caller. */
@@ -213,7 +275,7 @@ export async function commitCatchUpTransaction(transaction) {
       assertSerializableDomain(transaction.context.chatMetadata?.[META_KEY] ?? {},
         transactionDataBoundary(metadataSnapshotPath));
       if (transaction.context.groupId) await saveGroupChatDirect(transaction.context);
-      else await saveChat();
+      else { await waitForHostChatSave(); await saveChat(); }
     }
     transaction.state = 'committed';
     transaction.terminal_disposition = 'committed';
@@ -275,7 +337,7 @@ export async function checkpointCatchUpTransaction(transaction) {
     saveSettingsDebounced.flush?.();
     if (transaction.metadataDirty) {
       if (transaction.context.groupId) await saveGroupChatDirect(transaction.context);
-      else await saveChat();
+      else { await waitForHostChatSave(); await saveChat(); }
     }
     transaction.metadataBefore = metadataBefore;
     transaction.settingsBefore = settingsBefore;

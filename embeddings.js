@@ -59,6 +59,18 @@ const embeddingCache = new Map();
 // this session so we don't spam a toastr on every extraction pass.
 let embeddingWarnedThisSession = false;
 
+/** fetch() that rides out a brief network failure before giving up. */
+async function fetchWithRetry(url, options) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fetch(url, options);
+    } catch (error) {
+      if (attempt >= 3) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 2000 * attempt));
+    }
+  }
+}
+
 /**
  * Fetches embedding vectors for a list of texts in a single API call.
  * Texts already in the cache are not re-fetched. Returns a Map from
@@ -103,7 +115,7 @@ export async function getEmbeddingBatch(texts) {
       const headers = { 'Content-Type': 'application/json' };
       const apiKey = settings.embedding_api_key || '';
       if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
-      const response = await fetch(`${baseUrl}/v1/embeddings`, {
+      const response = await fetchWithRetry(`${baseUrl}/v1/embeddings`, {
         method: 'POST',
         headers,
         body: JSON.stringify({ input: uncached, model }),
@@ -115,7 +127,7 @@ export async function getEmbeddingBatch(texts) {
     } else {
       // Ollama endpoint: /api/embed
       // Response shape: { embeddings: [[...], ...] }
-      const response = await fetch(`${baseUrl}/api/embed`, {
+      const response = await fetchWithRetry(`${baseUrl}/api/embed`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
