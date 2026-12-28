@@ -1383,6 +1383,7 @@ export async function generateProfiles(characterName, abortCheck = null, options
 
   try {
     const response = await requestProfile(applyPromptOverride(prompt, PROMPT_TASKS.PROFILES, characterName), {
+      task: 'profiles',
       responseLength: settings.profiles_response_length ?? 600,
     });
 
@@ -1412,7 +1413,7 @@ export async function generateProfiles(characterName, abortCheck = null, options
         // schema contract. It is a format re-emission, never new generation.
         repaired = await requestProfile(
           applyPromptOverride(buildProfileFormatRepairPrompt(response), PROMPT_TASKS.PROFILES, characterName),
-          { responseLength: settings.profiles_response_length ?? 600 },
+          { task: 'profile-format-repair', responseLength: settings.profiles_response_length ?? 600 },
         );
         parsed = parseProfileOutput(repaired, { requireAll: true });
         formatCorrectionSucceeded = Boolean(parsed);
@@ -1581,7 +1582,7 @@ export async function generateProfiles(characterName, abortCheck = null, options
           buildProfileRelationshipCorrectionPrompt(correctionFields),
           PROMPT_TASKS.PROFILES,
           characterName,
-        ), { responseLength: Math.min(Number(settings.profiles_response_length ?? 600), 600) });
+        ), { task: 'profile-relationship-correction', responseLength: Math.min(Number(settings.profiles_response_length ?? 600), 600) });
         const correctedPartial = parseProfileOutput(correction) ?? {};
         const acceptedMatrix = String(parsed.relationship_matrix ?? '').trim();
         const correctedMatrix = String(correctedPartial.relationship_matrix ?? '').trim();

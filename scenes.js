@@ -291,7 +291,7 @@ export async function sceneSimilarity(a, b) {
 export async function detectSceneBreakAI(messageText, previousMessageText, onError = null) {
   try {
     const prompt = buildSceneDetectPrompt(messageText, previousMessageText);
-    const response = await generateMemoryExtract(applyPromptOverride(prompt, PROMPT_TASKS.SCENE_SUMMARY), { responseLength: 5 });
+    const response = await generateMemoryExtract(applyPromptOverride(prompt, PROMPT_TASKS.SCENE_SUMMARY), { task: 'scene-detection', responseLength: 5 });
     return response?.trim().toUpperCase().startsWith('YES') ?? false;
   } catch (err) {
     console.error('[Smart Memory Enhanced] AI scene break detection failed:', err);
@@ -399,7 +399,7 @@ export async function detectSceneBreakAIBatch(candidates, options = {}) {
       // former 16-token allowance frequently cut off confidence fields or all
       // but the first item from local-model responses.
       const responseBudget = attempt.requested_output_budget;
-      const response = await requestSceneBatch(applyPromptOverride(buildSceneDetectBatchPrompt(batch), PROMPT_TASKS.SCENE_SUMMARY), { responseLength: responseBudget, temperature: 0 });
+      const response = await requestSceneBatch(applyPromptOverride(buildSceneDetectBatchPrompt(batch), PROMPT_TASKS.SCENE_SUMMARY), { task: 'scene-detection', responseLength: responseBudget, temperature: 0 });
       attempt.request_completed = true;
       attempt.response_present = Boolean(String(response ?? '').trim());
       if (!attempt.response_present) { attempt.returned_none = true; attempt.parser_failure_reason = 'empty_provider_response'; throw new Error('Empty scene-boundary batch response.'); }
@@ -426,7 +426,7 @@ export async function detectSceneBreakAIBatch(candidates, options = {}) {
         diagnostics.retried_batches++; diagnostics.repair_requests_sent++; diagnostics.requests_sent++; diagnostics.format_repair_requests++; diagnostics.total_provider_requests++;
         const repairAttempt = { request_attempt_id: lineage.next_attempt_id++, root_batch_id: attempt.root_batch_id, parent_attempt_id: attempt.request_attempt_id, attempt_type: 'format_repair', split_depth: attempt.split_depth, candidate_ids_requested: attempt.candidate_ids_requested, candidate_count_requested: batch.length, request_completed: false, response_present: false, parser_failure_reason: null, provider_error: null, returned_none: false };
         try {
-          const repaired = await generateMemoryExtract(applyPromptOverride(buildSceneDetectBatchRepairPrompt(response, attempt.candidate_ids_requested), PROMPT_TASKS.SCENE_SUMMARY), { responseLength: responseBudget, temperature: 0 });
+          const repaired = await generateMemoryExtract(applyPromptOverride(buildSceneDetectBatchRepairPrompt(response, attempt.candidate_ids_requested), PROMPT_TASKS.SCENE_SUMMARY), { task: 'scene-detection-repair', responseLength: responseBudget, temperature: 0 });
           repairAttempt.request_completed = true;
           repairAttempt.response_present = Boolean(String(repaired ?? '').trim());
           const repairedParsed = parseBatch(repaired, attempt.candidate_ids_requested);
@@ -901,6 +901,7 @@ export async function summarizeScene(sceneMessages) {
     const prompt = buildSceneSummaryPrompt(sceneText.slice(0, 2000), formatCanonicalRosterForPrompt(roster));
 
     const response = await generateMemoryExtract(applyPromptOverride(prompt, PROMPT_TASKS.SCENE_SUMMARY), {
+      task: 'scene-summary',
       responseLength: settings.scene_summary_length ?? 200,
     });
 

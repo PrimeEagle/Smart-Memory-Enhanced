@@ -87,6 +87,7 @@ export async function generateRecap() {
   const settings = extension_settings[MODULE_NAME];
   try {
     const response = await generateMemorySummarize(applyPromptOverride(RECAP_PROMPT, PROMPT_TASKS.RECAP), {
+      task: 'recap',
       responseLength: settings.recap_response_length ?? 300,
       includeLastMessage: true,
     });

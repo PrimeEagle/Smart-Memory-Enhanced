@@ -365,6 +365,102 @@ test('ST 1.20 checkpoints require acknowledgement and cannot cross a chat reload
   }
 });
 
+test('late provider waits retain source, task and lifecycle evidence after ordinary timing history rolls over', async (t) => {
+  const tx = beginCatchUpTransaction({ chatMetadata: { [META_KEY]: {} } }, {
+    logical_run_id: 'late-timer', source_range: { start: 1833, end: 1844 },
+  });
+  const doc = new EventTarget();
+  doc.visibilityState = 'hidden';
+  const originalDocument = globalThis.document;
+  globalThis.document = doc;
+  const start = Math.ceil(performance.now());
+  let elapsed = 0;
+  t.mock.method(performance, 'now', () => start + elapsed);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  globalThis.smeTestBoundedHostCall = () => 'private reply';
+  try {
+    await generateMemoryExtract('private prompt');
+    boundedTransportSettings.provider_request_delay_ms = 2000;
+    const next = generateMemoryExtract('private trigger', { task: 'session-triggers' });
+    elapsed = 1000;
+    doc.dispatchEvent(new Event('freeze'));
+    elapsed = 1072000;
+    doc.dispatchEvent(new Event('resume'));
+    doc.visibilityState = 'visible';
+    doc.dispatchEvent(new Event('visibilitychange'));
+    t.mock.timers.tick(2000);
+    await next;
+    boundedTransportSettings.provider_request_delay_ms = 0;
+    for (let i = 0; i < 25; i++) await generateMemoryExtract('more work');
+    const timing = getMemorizeTiming('late-timer');
+    assert.equal(timing.recent.some((item) => item.category === 'provider_delay'), false);
+    assert.equal(timing.long_wait_count, 1);
+    const [wait] = timing.long_waits;
+    assert.equal(wait.task, 'session-triggers');
+    assert.deepEqual(wait.source_range, { start: 1833, end: 1844 });
+    assert.deepEqual([wait.scheduled_ms, wait.actual_ms, wait.overrun_ms], [2000, 1072000, 1070000]);
+    assert.deepEqual([wait.visibility_start, wait.visibility_end], ['hidden', 'visible']);
+    assert.deepEqual(wait.lifecycle_events.map((event) => event.type), ['freeze', 'resume', 'visibilitychange']);
+    assert.equal(wait.other_completions, 0);
+    assert.equal(wait.deadline_extension_ms, 0);
+    const compact = selectDiagnosticsProjection({ current: {
+      catch_up_recovery: { available: true }, memorize_timing: timing,
+    } });
+    assert.deepEqual(compact.memorize_timing.long_waits, timing.long_waits);
+    assert.doesNotMatch(JSON.stringify(compact.memorize_timing), /private/);
+    wait.lifecycle_events.length = 0;
+    assert.equal(getMemorizeTiming('late-timer').long_waits[0].lifecycle_events.length, 3);
+  } finally {
+    boundedTransportSettings.provider_request_delay_ms = 0;
+    rollbackCatchUpTransaction(tx);
+    delete globalThis.smeTestBoundedHostCall;
+    if (originalDocument === undefined) delete globalThis.document;
+    else globalThis.document = originalDocument;
+  }
+});
+
+test('another provider completion extends a pacing deadline without a late timer', async (t) => {
+  const tx = beginCatchUpTransaction({ chatMetadata: { [META_KEY]: {} } }, { logical_run_id: 'extended' });
+  const start = Math.ceil(performance.now());
+  let elapsed = 0;
+  t.mock.method(performance, 'now', () => start + elapsed);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let calls = 0;
+  globalThis.smeTestBoundedHostCall = () => ++calls === 1 ? gate : 'OK';
+  const advance = async (ms) => {
+    elapsed += ms;
+    t.mock.timers.tick(ms);
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+  try {
+    boundedTransportSettings.provider_max_concurrency = 2;
+    const first = generateMemoryExtract('first');
+    await generateMemoryExtract('second');
+    boundedTransportSettings.provider_request_delay_ms = 10000;
+    const third = generateMemoryExtract('third', { task: 'session-triggers' });
+    await advance(6000);
+    release('OK');
+    await first;
+    await advance(4000);
+    assert.equal(calls, 2);
+    await advance(6000);
+    await third;
+    const [wait] = getMemorizeTiming('extended').long_waits;
+    assert.deepEqual([wait.scheduled_ms, wait.actual_ms, wait.deadline_extension_ms], [10000, 16000, 6000]);
+    assert.equal(wait.other_completions, 1);
+    assert.equal(wait.timer_count, 2);
+    assert.equal(wait.source_range, null);
+  } finally {
+    release('OK');
+    delete boundedTransportSettings.provider_max_concurrency;
+    boundedTransportSettings.provider_request_delay_ms = 0;
+    rollbackCatchUpTransaction(tx);
+    delete globalThis.smeTestBoundedHostCall;
+  }
+});
+
 test('provider pacing overlaps local work, honors zero, and is interruptible without dispatch', async (t) => {
   const context = { chatId: 'paced', chatMetadata: { [META_KEY]: {} } };
   const tx = beginCatchUpTransaction(context, { logical_run_id: 'paced' });
@@ -404,6 +500,7 @@ test('provider pacing overlaps local work, honors zero, and is interruptible wit
     assert.deepEqual(dispatches, [0, 2000, 5000, 5001]);
     const timing = getMemorizeTiming('paced');
     assert.equal(timing.tasks['longterm-multi-owner'].provider_delay.total_ms, 500);
+    assert.equal(timing.long_wait_count, 0);
     assert.equal(timing.totals.provider_operation.count, 4);
   } finally {
     resume?.();

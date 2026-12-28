@@ -318,7 +318,7 @@ export async function runStateCardExtraction(characterName, messages, abortCheck
 
     const prompt = buildStateCardPrompt(chatExcerpt, entityList, formatCanonicalRosterForPrompt(buildCanonicalRoster(getContext())));
 
-    const response = await generateMemoryExtract(applyPromptOverride(prompt, PROMPT_TASKS.STATE_LEDGER, characterName), { responseLength: 400 });
+    const response = await generateMemoryExtract(applyPromptOverride(prompt, PROMPT_TASKS.STATE_LEDGER, characterName), { task: 'state-ledger', responseLength: 400 });
     smLog('[Smart Memory Enhanced] State ledger raw response:', response);
 
     if (!response || response.trim().toUpperCase() === 'NONE') return 0;

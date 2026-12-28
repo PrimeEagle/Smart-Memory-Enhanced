@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.124] - 2026-12-28
+
+- Memorize Chat diagnostics now retain the last 16 provider waits that exceeded their scheduled duration by more than five seconds, independently of the ordinary timing history.
+- Each record in `memorize_timing.long_waits` includes the task, source range when available, scheduled and actual duration, visibility and freeze/resume events, and any pacing deadline extension caused by other provider completions.
+- Added task labels for trigger generation, consolidation and other previously unnamed requests. Timing observations require no extra checkpoint writes and contain no chat text.
+- Added integration coverage for late timers, overlapping provider completions and timing history rollover.
+
 ## [0.9.123] - 2026-12-28
 
 - Memorize Chat counts time spent processing results and saving checkpoints toward the minimum wait between provider requests. A zero setting disables the wait. Transient retries retain their backoff and request limits.

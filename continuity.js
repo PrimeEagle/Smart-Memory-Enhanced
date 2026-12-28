@@ -199,6 +199,7 @@ export async function checkContinuityDetailed(characterName, { trigger = 'manual
   }
   try {
     const response = await generateMemoryExtract(render(selection.facts), {
+      task: 'continuity-check',
       responseLength: settings.continuity_response_length ?? 300,
     });
     const verdict = parseContinuityVerdict(response);
@@ -226,6 +227,7 @@ export async function generateRepair(contradictions, characterName, { continuity
   const prompt = buildRepairPrompt(contradictions, facts);
 
   const note = await generateMemoryExtract(applyPromptOverride(prompt, PROMPT_TASKS.CONTINUITY, characterName), {
+    task: 'continuity-note',
     responseLength: settings.continuity_response_length ?? 300,
   });
 

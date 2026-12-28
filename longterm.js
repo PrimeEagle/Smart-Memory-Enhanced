@@ -2204,6 +2204,7 @@ export async function extractAndStoreMemories(characterName, recentMessages, sta
         try {
           const triggerPrompt = buildTriggerGenerationPrompt(mem.content);
           const triggerResponse = await generateMemoryExtract(applyPromptOverride(triggerPrompt, PROMPT_TASKS.LONGTERM_EXTRACTION, characterName), {
+            task: 'longterm-triggers',
             responseLength: 60,
           });
           const raw = parseTriggerResponse(triggerResponse, mem.content);
@@ -2255,7 +2256,7 @@ export async function extractAndStoreMemories(characterName, recentMessages, sta
           cardExcerpt,
           formatCanonicalRosterForPrompt(buildCanonicalRoster(getContext())),
         );
-        const relResponse = await generateMemoryExtract(applyPromptOverride(relPrompt, PROMPT_TASKS.RELATIONSHIPS, characterName), { responseLength: 300 });
+        const relResponse = await generateMemoryExtract(applyPromptOverride(relPrompt, PROMPT_TASKS.RELATIONSHIPS, characterName), { task: 'longterm-relationships', responseLength: 300 });
         const deltas = parseRelationshipDeltaResponse(relResponse);
 
         // Only store pairs where the character is one of the parties.
@@ -2610,7 +2611,7 @@ export async function consolidateMemories(characterName, force = false) {
 
       const response = await generateMemoryExtract(
         applyPromptOverride(buildLongtermConsolidationPrompt(type, baseText, batchText), PROMPT_TASKS.LONGTERM_EXTRACTION, characterName),
-        { responseLength: Math.max(400, (base.length + unprocessed.length) * 60) },
+        { task: 'longterm-consolidation', responseLength: Math.max(400, (base.length + unprocessed.length) * 60) },
       );
 
       smLog(`[Smart Memory Enhanced] Consolidation response for [${type}]:`, response);

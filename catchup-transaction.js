@@ -84,7 +84,7 @@ export function beginCatchUpTransaction(context, ownership = {}) {
     settingsBefore: cloneTransactionData(extension_settings[MODULE_NAME] ?? {}, settingsSnapshotPath),
     metadataDirty: false,
     durableCheckpointCount: 0,
-    timing: beginTimingScope(ownership.logical_run_id),
+    timing: beginTimingScope(ownership.logical_run_id, ownership.source_range),
   };
   return activeTransaction;
 }

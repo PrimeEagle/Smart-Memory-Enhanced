@@ -305,8 +305,8 @@ import {
 } from './shortterm-recovery-utils.js';
 
 const SME_BUILD_IDENTITY = Object.freeze({
-  extension_version: '0.9.123',
-  build_fingerprint: 'sme-v0.9.123-pacing-verification-timing-r1',
+  extension_version: '0.9.124',
+  build_fingerprint: 'sme-v0.9.124-long-wait-diagnostics-r1',
   recovery_schema_version: SHORTTERM_RECOVERY_SCHEMA_VERSION,
   loaded_module_schema_versions: Object.freeze({
     shortterm_recovery: SHORTTERM_RECOVERY_SCHEMA_VERSION,
@@ -6013,7 +6013,6 @@ export function bindSettingsUI(ctrl) {
         );
         const processed = Math.min(i + chunk.length, total);
         const pct = Math.round((processed / total) * 100);
-        const chunkTransaction = beginRunTransaction('source_extraction');
         setStatusMessage(
           `Catching up... (${i}/${total} messages, ${Math.round((i / total) * 100)}%)`,
         );
@@ -6023,8 +6022,8 @@ export function bindSettingsUI(ctrl) {
           source_start_index: chunk[0]?.__sme_original_index ?? null,
           source_end_index: chunk.at(-1)?.__sme_original_index ?? null,
         };
-        trackMemorizeTransaction(controllerRuntime, chunkTransaction, {
-          phase: 'source_extraction', source_range: { start: currentRange.source_start_index, end: currentRange.source_end_index },
+        const chunkTransaction = beginRunTransaction('source_extraction', {
+          source_range: { start: currentRange.source_start_index, end: currentRange.source_end_index },
         });
         updateMemorizeControllerHeartbeat(checkpoint, controllerRuntime, {
           await_point: 'transaction_checkpoint', progress: true,

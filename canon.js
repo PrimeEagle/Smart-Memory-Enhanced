@@ -207,6 +207,7 @@ export async function generateCanon(characterName) {
   const prompt = buildCanonSummaryPrompt(characterName, arcTexts, memoriesText);
 
   const response = await generateMemoryExtract(applyPromptOverride(prompt, PROMPT_TASKS.CANON, characterName), {
+    task: 'canon-summary',
     responseLength: settings.canon_response_length ?? 600,
   });
 

@@ -412,6 +412,7 @@ export async function extractEpistemicKnowledge(
     );
 
     const response = await generateMemoryExtract(applyPromptOverride(prompt, PROMPT_TASKS.EPISTEMIC, characterName), {
+      task: 'epistemic',
       responseLength: settings.epistemic_response_length ?? 400,
     });
 

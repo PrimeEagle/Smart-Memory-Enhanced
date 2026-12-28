@@ -54,7 +54,7 @@ import { classifyOpenAiResponseEnvelope } from './provider-response-utils.js';
 import { providerTransportStatus as providerErrorStatus, providerRequiresIntervention } from './provider-dispatch-boundary.js';
 import { cloneSerializableDomain } from './serializable-domain.js';
 import { createMemoryRequestQueue, MEMORY_REQUEST_PAUSED } from './memorize-stop-control.js';
-import { currentTimingScope, providerTimingTask, startTiming, timeOperation } from './memorize-timing.js';
+import { currentTimingScope, observeProviderWait, providerTimingTask, startTiming, timeOperation } from './memorize-timing.js';
 import {
   inspectOpenAiSsePayload,
   summarizeOpenAiStreamEvents,
@@ -116,29 +116,46 @@ function providerSettings() {
 }
 
 let lastProviderCompletion = -Infinity;
+let providerCompletionCount = 0;
 
 function queueMemoryRequest(task, run) {
   const scope = currentTimingScope();
+  const sourceRange = scope?.sourceRange;
   const finishWait = startTiming('provider_queue_wait', scope, task);
   return requestQueue.enqueue(() => {
     finishWait();
     const epoch = memoryCancellationEpoch;
     return retryTransientMemoryOperation(async () => {
       // Recheck after wakeup: another concurrent request may have completed.
-      while (epoch === memoryCancellationEpoch) {
-        const delayMs = providerSettings().delayMs;
-        if (!delayMs) break;
-        const remaining = lastProviderCompletion + delayMs - performance.now();
-        if (remaining <= 0) break;
-        await timeOperation('provider_delay', () => sleep(Math.ceil(remaining), true), scope, task);
+      const delayMs = providerSettings().delayMs;
+      const originalDeadline = lastProviderCompletion + delayMs;
+      const scheduled = Math.ceil(originalDeadline - performance.now());
+      if (delayMs && scheduled > 0) {
+        const completionCount = providerCompletionCount;
+        let timerCount = 0;
+        await observeProviderWait(scope, task, 'provider_delay', scheduled, async () => {
+          let remaining = scheduled;
+          while (remaining > 0 && epoch === memoryCancellationEpoch) {
+            timerCount++;
+            await sleep(remaining, true);
+            const currentDelay = providerSettings().delayMs;
+            remaining = currentDelay ? Math.ceil(lastProviderCompletion + currentDelay - performance.now()) : 0;
+          }
+        }, () => ({
+            timer_count: timerCount,
+            other_completions: providerCompletionCount - completionCount,
+            deadline_extension_ms: Math.max(0, Math.round(lastProviderCompletion + delayMs - originalDeadline)),
+            interrupted: epoch !== memoryCancellationEpoch,
+          }), sourceRange);
       }
       if (epoch !== memoryCancellationEpoch) return '';
       try {
         return await timeOperation('provider_operation', run, scope, task);
       } finally {
         lastProviderCompletion = performance.now();
+        providerCompletionCount++;
       }
-    }, { interruptible: true, scope, task });
+    }, { interruptible: true, scope, task, sourceRange });
   }).finally(finishWait);
 }
 
@@ -208,7 +225,7 @@ function retryAfterMs(value) {
   return Number.isNaN(timestamp) ? 0 : Math.max(0, timestamp - Date.now());
 }
 
-export async function retryTransientMemoryOperation(run, { interruptible = false, scope, task = null } = {}) {
+export async function retryTransientMemoryOperation(run, { interruptible = false, scope, task = null, sourceRange } = {}) {
   const { maxRetries } = providerSettings();
   const cancellationEpoch = memoryCancellationEpoch;
   for (let attempt = 0; ; attempt++) {
@@ -222,7 +239,12 @@ export async function retryTransientMemoryOperation(run, { interruptible = false
       if (!isTransientProviderError(err) || attempt >= maxRetries) throw err;
       const backoff = Math.max(retryAfterMs(err.retryAfter), 10000 * 2 ** attempt);
       retryListeners.forEach((listener) => listener({ attempt: attempt + 1, delayMs: backoff, error: err }));
-      await timeOperation('provider_retry_backoff', () => sleep(backoff, interruptible), scope, task);
+      if (task) {
+        await observeProviderWait(scope, task, 'provider_retry_backoff', backoff,
+          () => sleep(backoff, interruptible), () => ({
+            interrupted: cancellationEpoch !== memoryCancellationEpoch,
+          }), sourceRange);
+      } else await timeOperation('provider_retry_backoff', () => sleep(backoff, interruptible), scope);
     }
   }
 }

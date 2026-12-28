@@ -2203,6 +2203,7 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
         try {
           const triggerPrompt = buildTriggerGenerationPrompt(mem.content);
           const triggerResponse = await generateMemoryExtract(applyPromptOverride(triggerPrompt, PROMPT_TASKS.SESSION_EXTRACTION), {
+            task: 'session-triggers',
             responseLength: 60,
           });
           const raw = parseTriggerResponse(triggerResponse, mem.content);
@@ -2719,7 +2720,7 @@ export async function consolidateSessionMemories(force = false, abortCheck = nul
 
       const response = await generateMemoryExtract(
         applyPromptOverride(buildSessionConsolidationPrompt(type, baseText, batchText), PROMPT_TASKS.SESSION_EXTRACTION),
-        { responseLength: Math.max(400, (base.length + unprocessed.length) * 60) },
+        { task: 'session-consolidation', responseLength: Math.max(400, (base.length + unprocessed.length) * 60) },
       );
 
       smLog(`[Smart Memory Enhanced] Session consolidation response for [${type}]:`, response);
