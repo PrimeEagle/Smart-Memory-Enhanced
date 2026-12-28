@@ -54,7 +54,7 @@ import { classifyOpenAiResponseEnvelope } from './provider-response-utils.js';
 import { providerTransportStatus as providerErrorStatus, providerRequiresIntervention } from './provider-dispatch-boundary.js';
 import { cloneSerializableDomain } from './serializable-domain.js';
 import { createMemoryRequestQueue, MEMORY_REQUEST_PAUSED } from './memorize-stop-control.js';
-import { startTiming, timeOperation } from './memorize-timing.js';
+import { currentTimingScope, providerTimingTask, startTiming, timeOperation } from './memorize-timing.js';
 import {
   inspectOpenAiSsePayload,
   summarizeOpenAiStreamEvents,
@@ -107,18 +107,38 @@ const sleep = (ms, interruptible) => new Promise((resolve) => {
 
 function providerSettings() {
   const settings = extension_settings[MODULE_NAME] ?? {};
+  const configuredDelay = Number(settings.provider_request_delay_ms ?? 2000);
   return {
     concurrency: Math.max(1, Number(settings.provider_max_concurrency) || 1),
-    delayMs: Math.max(0, Number(settings.provider_request_delay_ms) || 2000),
+    delayMs: Number.isFinite(configuredDelay) ? Math.max(0, configuredDelay) : 2000,
     maxRetries: Math.max(0, Number(settings.provider_max_retries) || 5),
   };
 }
 
-function queueMemoryRequest(run) {
-  const finishWait = startTiming('provider_queue_wait');
+let lastProviderCompletion = -Infinity;
+
+function queueMemoryRequest(task, run) {
+  const scope = currentTimingScope();
+  const finishWait = startTiming('provider_queue_wait', scope, task);
   return requestQueue.enqueue(() => {
     finishWait();
-    return run();
+    const epoch = memoryCancellationEpoch;
+    return retryTransientMemoryOperation(async () => {
+      // Recheck after wakeup: another concurrent request may have completed.
+      while (epoch === memoryCancellationEpoch) {
+        const delayMs = providerSettings().delayMs;
+        if (!delayMs) break;
+        const remaining = lastProviderCompletion + delayMs - performance.now();
+        if (remaining <= 0) break;
+        await timeOperation('provider_delay', () => sleep(Math.ceil(remaining), true), scope, task);
+      }
+      if (epoch !== memoryCancellationEpoch) return '';
+      try {
+        return await timeOperation('provider_operation', run, scope, task);
+      } finally {
+        lastProviderCompletion = performance.now();
+      }
+    }, { interruptible: true, scope, task });
   }).finally(finishWait);
 }
 
@@ -188,15 +208,13 @@ function retryAfterMs(value) {
   return Number.isNaN(timestamp) ? 0 : Math.max(0, timestamp - Date.now());
 }
 
-export async function retryTransientMemoryOperation(run, { interruptible = false } = {}) {
-  const { delayMs, maxRetries } = providerSettings();
+export async function retryTransientMemoryOperation(run, { interruptible = false, scope, task = null } = {}) {
+  const { maxRetries } = providerSettings();
   const cancellationEpoch = memoryCancellationEpoch;
   for (let attempt = 0; ; attempt++) {
     try {
       if (cancellationEpoch !== memoryCancellationEpoch) return '';
-      const result = await timeOperation('provider_operation', run);
-      if (cancellationEpoch !== memoryCancellationEpoch) return '';
-      if (delayMs) await timeOperation('provider_delay', () => sleep(delayMs, interruptible));
+      const result = await run();
       if (cancellationEpoch !== memoryCancellationEpoch) return '';
       return result;
     } catch (err) {
@@ -204,7 +222,7 @@ export async function retryTransientMemoryOperation(run, { interruptible = false
       if (!isTransientProviderError(err) || attempt >= maxRetries) throw err;
       const backoff = Math.max(retryAfterMs(err.retryAfter), 10000 * 2 ** attempt);
       retryListeners.forEach((listener) => listener({ attempt: attempt + 1, delayMs: backoff, error: err }));
-      await timeOperation('provider_retry_backoff', () => sleep(backoff, interruptible));
+      await timeOperation('provider_retry_backoff', () => sleep(backoff, interruptible), scope, task);
     }
   }
 }
@@ -1096,8 +1114,7 @@ export async function generateMemoryExtract(prompt, {
 } = {}) {
   const onRequestDiagnostic = currentMemoryRequestCallback(reportDiagnostic);
   try {
-    return await queueMemoryRequest(() =>
-      retryTransientMemoryOperation(async () => {
+    return await queueMemoryRequest(providerTimingTask(task, 'other-extraction'), async () => {
       const source = getSource();
       const capabilities = getMemoryProviderCapabilities();
       const priorMessages = systemPrompt && capabilities.system_role
@@ -1154,7 +1171,7 @@ export async function generateMemoryExtract(prompt, {
       : null;
       return charLimit !== null && stripped.length > charLimit
         ? stripped.slice(0, charLimit) : stripped;
-      }, { interruptible: true }),
+      },
     );
   } catch (error) {
     if (error?.code === MEMORY_REQUEST_PAUSED) throw error;
@@ -1221,8 +1238,7 @@ export async function generateMemorySummarize(
   { responseLength = 1500, skipWIAN = true, includeLastMessage = false, chatMessages = null, task = null, onRequestDiagnostic: reportDiagnostic = null } = {},
 ) {
   const onRequestDiagnostic = currentMemoryRequestCallback(reportDiagnostic);
-  return queueMemoryRequest(() =>
-    retryTransientMemoryOperation(async () => {
+  return queueMemoryRequest(providerTimingTask(task, 'other-summary'), async () => {
   const source = getSource();
 
   // For direct API sources (Ollama, OpenAI-compat, connection profile), build the chat
@@ -1313,6 +1329,6 @@ export async function generateMemorySummarize(
     responseLength,
     removeReasoning: true,
   });
-    }, { interruptible: true }),
+    },
   );
 }

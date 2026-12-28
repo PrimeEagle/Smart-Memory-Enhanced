@@ -1084,7 +1084,7 @@ export async function extractSessionMemories(recentMessages, abortCheck = null, 
         response = await pipeline.executeSelectedAction('dispatch_provider_request',
           async () => generateMemoryExtract(primaryProviderRequest.prompt, {
             responseLength,
-            ...(singleSourcePlan ? { task: 'session-single-source-decision' } : {}),
+            task: singleSourcePlan ? 'session-single-source-decision' : 'session-extraction',
             systemPrompt: primaryProviderRequest.systemPrompt,
             providerConstraints: primaryProviderRequest.providerConstraints,
           }), { attempt_id: providerAttempt?.attempt_id });

@@ -25,6 +25,7 @@ import { createRuntimeEffectExecutor } from '../runtime-effect-executor.js';
 import { createLongtermOwnerEffectExecutor, createLongtermOwnerPersistencePlan } from '../longterm-owner-persistence.js';
 import { createMemorizeExecutionAggregate, recordMemorizeActionReceipt } from '../memorize-execution-kernel.js';
 import { getMemorizeTiming } from '../memorize-timing.js';
+import { confirmUncertainSupersessions } from '../longterm-verification.js';
 import { prepareMemorizeUnitOfWork, markMemorizeRecordsApplied, commitMemorizeUnitOfWork } from '../memorize-unit-of-work.js';
 import { settleMemorizeTransactionCheckpoint } from '../memorize-transaction-settlement.js';
 import { runSessionActionController } from '../session-action-controller.js';
@@ -257,9 +258,10 @@ const testWindow = { fetch: (...args) => globalThis.smeHost120.fetch(...args) };
 globalThis.window = testWindow;
 const host120 = await import(transactionUrl + '?host120');
 delete globalThis.window;
-const boundedTransportSettings = { source: 'main', provider_request_delay_ms: -1 };
+const boundedTransportSettings = { source: 'main', provider_request_delay_ms: 0 };
 globalThis.smeTestBoundedTransportSettings = { [MODULE_NAME]: boundedTransportSettings };
-const { generateMemorySummarize, generateMemoryExtract, retryTransientMemoryOperation } = await import(memoryTransportUrl);
+const { generateMemorySummarize, generateMemoryExtract, retryTransientMemoryOperation,
+  pauseCurrentMemoryGeneration, getMemoryInputBudget } = await import(memoryTransportUrl);
 
 test('HTTPS denial records the actual OpenAI-compatible route without retry or proxy fallback', async () => {
   const originalFetch = globalThis.fetch;
@@ -363,6 +365,152 @@ test('ST 1.20 checkpoints require acknowledgement and cannot cross a chat reload
   }
 });
 
+test('provider pacing overlaps local work, honors zero, and is interruptible without dispatch', async (t) => {
+  const context = { chatId: 'paced', chatMetadata: { [META_KEY]: {} } };
+  const tx = beginCatchUpTransaction(context, { logical_run_id: 'paced' });
+  const dispatches = [];
+  const start = Math.ceil(performance.now());
+  let elapsed = 0;
+  t.mock.method(performance, 'now', () => start + elapsed);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const advance = async (ms) => {
+    elapsed += ms;
+    t.mock.timers.tick(ms);
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+  globalThis.smeTestBoundedHostCall = () => { dispatches.push(elapsed); return 'Answer'; };
+  let resume;
+  try {
+    await generateMemoryExtract('First', { task: 'session-extraction' });
+    boundedTransportSettings.provider_request_delay_ms = 2000;
+    await advance(1500);
+    const second = generateMemoryExtract('Second', { task: 'longterm-multi-owner' });
+    await advance(499);
+    assert.deepEqual(dispatches, [0]);
+    await advance(1);
+    assert.equal(await second, 'Answer');
+    await retryTransientMemoryOperation(() => 'local checkpoint');
+    await advance(3000);
+    assert.equal(await generateMemoryExtract('Third'), 'Answer');
+    assert.deepEqual(dispatches, [0, 2000, 5000]);
+    const waiting = generateMemoryExtract('Must not run');
+    resume = pauseCurrentMemoryGeneration();
+    await assert.rejects(waiting, { code: MEMORY_REQUEST_PAUSED });
+    resume();
+    resume = null;
+    await advance(1);
+    boundedTransportSettings.provider_request_delay_ms = 0;
+    await generateMemoryExtract('No delay');
+    assert.deepEqual(dispatches, [0, 2000, 5000, 5001]);
+    const timing = getMemorizeTiming('paced');
+    assert.equal(timing.tasks['longterm-multi-owner'].provider_delay.total_ms, 500);
+    assert.equal(timing.totals.provider_operation.count, 4);
+  } finally {
+    resume?.();
+    boundedTransportSettings.provider_request_delay_ms = 0;
+    rollbackCatchUpTransaction(tx);
+    delete globalThis.smeTestBoundedHostCall;
+  }
+});
+
+test('Long-Term verification batches use the real provider, target only unresolved IDs and preserve local decisions', async () => {
+  const tx = beginCatchUpTransaction({ chatMetadata: { [META_KEY]: {} } }, { logical_run_id: 'verification' });
+  const pairs = Array.from({ length: 10 }, (_, i) => ({
+    candText: `candidate-${i}`, candObj: { content: `Candidate ${i}` },
+    existingId: `old-${i}`, existingContent: `Existing ${i}`,
+  }));
+  const superseded = new Map([['candidate-9', 'pattern-match']]);
+  const prompts = [];
+  globalThis.smeTestBoundedHostCall = (kind, options) => {
+    if (kind === 'context') return { chatMetadata: {} };
+    prompts.push(options.prompt);
+    if (prompts.length === 1) return '8: UPDATE\n2: UPDATE\n2: INDEPENDENT\n1: INDEPENDENT\n3: UPDATE\n4: INDEPENDENT\n5: INDEPENDENT\n6: INDEPENDENT';
+    return options.prompt.includes('Candidate 1') ? 'UPDATE' : 'INDEPENDENT';
+  };
+  try {
+    await confirmUncertainSupersessions(pairs, superseded, {
+      generate: generateMemoryExtract, inputBudget: getMemoryInputBudget,
+    });
+    assert.equal(prompts.length, 4);
+    assert.match(prompts[1], /Candidate 1/);
+    assert.match(prompts[2], /Candidate 6/);
+    assert.match(prompts[3], /Candidate 8/);
+    assert.ok(prompts.every((prompt) => !prompt.includes('Candidate 9')));
+    assert.deepEqual([...superseded.entries()], [['candidate-9', 'pattern-match'],
+      ['candidate-1', 'old-1'], ['candidate-2', 'old-2'], ['candidate-7', 'old-7']]);
+    const timing = getMemorizeTiming('verification');
+    assert.equal(timing.tasks['longterm-supersession-verification'].provider_operation.count, 4);
+    assert.doesNotMatch(JSON.stringify(timing), /Candidate|Existing/);
+  } finally {
+    rollbackCatchUpTransaction(tx);
+    delete globalThis.smeTestBoundedHostCall;
+  }
+});
+
+test('verification respects context limits and never fans out a failed or paused request', async () => {
+  const pairs = ['A', 'B'].map((name) => ({
+    candText: name, candObj: { content: name }, existingId: name, existingContent: name,
+  }));
+  const decisions = new Map();
+  const calls = [];
+  await confirmUncertainSupersessions(pairs, decisions, {
+    inputBudget: (output) => output > 20 ? 0 : 500,
+    generate: async (prompt) => { calls.push(prompt); return 'UPDATE or INDEPENDENT'; },
+  });
+  assert.equal(calls.length, 2);
+  assert.equal(decisions.size, 0);
+  for (const code of ['offline', MEMORY_REQUEST_PAUSED, 'refused']) {
+    calls.length = 0;
+    const result = confirmUncertainSupersessions(pairs, decisions, {
+      inputBudget: () => 500,
+      generate: async () => {
+        calls.push(1);
+        throw Object.assign(new Error('failed'), { code, status: code === 'refused' ? 403 : null });
+      },
+    });
+    if (code === MEMORY_REQUEST_PAUSED) await assert.rejects(result, { code });
+    else if (code === 'refused') await assert.rejects(result, { sme_reason_code: 'provider_http_403' });
+    else await result;
+    assert.equal(calls.length, 1);
+    assert.equal(decisions.size, 0);
+  }
+});
+
+test('transient provider backoff and the minimum wait run concurrently, not in sequence', async (t) => {
+  const context = { chatMetadata: { [META_KEY]: {} } };
+  const tx = beginCatchUpTransaction(context, { logical_run_id: 'backoff' });
+  const start = Math.ceil(performance.now());
+  let elapsed = 0;
+  t.mock.method(performance, 'now', () => start + elapsed);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const calls = [];
+  globalThis.smeTestBoundedHostCall = () => {
+    calls.push(elapsed);
+    if (calls.length === 1) throw Object.assign(new Error('busy'), { status: 503 });
+    return 'OK';
+  };
+  try {
+    const response = generateMemoryExtract('Test', { task: 'session-extraction' });
+    await new Promise((resolve) => setImmediate(resolve));
+    boundedTransportSettings.provider_request_delay_ms = 2000;
+    elapsed = 9999;
+    t.mock.timers.tick(elapsed);
+    assert.deepEqual(calls, [0]);
+    elapsed++;
+    t.mock.timers.tick(1);
+    assert.equal(await response, 'OK');
+    assert.deepEqual(calls, [0, 10000]);
+    const task = getMemorizeTiming('backoff').tasks['session-extraction'];
+    assert.equal(task.provider_retry_backoff.total_ms, 10000);
+    assert.equal(task.provider_operation.count, 2);
+    assert.equal(task.provider_delay, undefined);
+  } finally {
+    boundedTransportSettings.provider_request_delay_ms = 0;
+    rollbackCatchUpTransaction(tx);
+    delete globalThis.smeTestBoundedHostCall;
+  }
+});
+
 test('live diagnostics separate provider queue time and local processing without exposing request data', async () => {
   const context = { chatId: 'timing-chat', chatMetadata: { [META_KEY]: {} } };
   const tx = beginCatchUpTransaction(context, { logical_run_id: 'timing-test' });
@@ -374,7 +522,7 @@ test('live diagnostics separate provider queue time and local processing without
     return 'Private response';
   };
   try {
-    const first = generateMemoryExtract('Private first prompt');
+    const first = generateMemoryExtract('Private first prompt', { task: 'Private task identifier' });
     const second = generateMemoryExtract('Private second prompt');
     const active = getMemorizeTiming('timing-test');
     assert.ok(active.in_progress.some((span) => span.category === 'provider_queue_wait'));
@@ -384,6 +532,7 @@ test('live diagnostics separate provider queue time and local processing without
     const timing = getMemorizeTiming('timing-test');
     assert.equal(timing.totals.provider_queue_wait.count, 2);
     assert.equal(timing.totals.provider_operation.count, 2);
+    assert.equal(timing.tasks['other-extraction'].provider_operation.count, 2);
     assert.deepEqual(timing.in_progress, []);
     const compact = selectDiagnosticsProjection({ current: {
       catch_up_recovery: { available: true }, memorize_timing: timing,

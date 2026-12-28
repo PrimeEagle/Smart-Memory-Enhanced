@@ -54,7 +54,7 @@ import {
   extension_prompt_roles,
   saveSettingsDebounced,
 } from '../../../../script.js';
-import { generateMemoryExtract, getMemoryInputBudget, retryTransientMemoryOperation } from './generate.js';
+import { generateMemoryExtract, getMemoryInputBudget } from './generate.js';
 import { describeProviderTransportFailure, providerRequiresIntervention } from './provider-dispatch-boundary.js';
 import { applyPromptOverride, PROMPT_TASKS } from './prompt-config.js';
 import { getContext, extension_settings } from '../../../extensions.js';
@@ -867,10 +867,10 @@ async function verifyArcSummarySemantics(candidate, evidence) {
     let label = '';
     // One retry is reserved for malformed output or a transient provider error.
     for (let attempt = 0; attempt < 2; attempt++) {
-      const response = await retryTransientMemoryOperation(() => generateMemoryExtract(
+      const response = await generateMemoryExtract(
         applyPromptOverride(prompt, PROMPT_TASKS.ARC_EXTRACTION),
         { responseLength: 16, task: 'arc-summary-semantic-verification' },
-      ));
+      );
       label = String(response ?? '').trim().toUpperCase();
       if (['SUPPORTED', 'AMBIGUOUS', 'UNSUPPORTED'].includes(label)) break;
     }

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.123] - 2026-12-28
+
+- Memorize Chat counts time spent processing results and saving checkpoints toward the minimum wait between provider requests. A zero setting disables the wait. Transient retries retain their backoff and request limits.
+- Long-Term batches up to eight uncertain memory pairs within the input budget. Missing or conflicting decisions receive individual checks. Failed or paused requests do not trigger a burst of follow-ups.
+- Diagnostics now include `memorize_timing.tasks` with per-task counts and durations for provider calls, queue waits, pacing and retry backoff, without prompt text or arbitrary task labels.
+- Added integration coverage for pacing, pause, retry backoff, batched verification, context limits and diagnostic privacy.
+
 ## [0.9.122] - 2026-12-27
 
 - Restored bounded retries for transient SillyTavern 1.20 chat integrity conflicts on both native saves and Memorize Chat checkpoints, including compressed requests.

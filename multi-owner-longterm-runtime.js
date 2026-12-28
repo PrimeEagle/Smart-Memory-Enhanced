@@ -219,6 +219,7 @@ export async function extractAndStoreMultiOwnerMemories(
           dispatch: async () => {
             try {
               return await (options.provider ?? generateMemoryExtract)(request.prompt, {
+                task: recoveringOwnerCoverage ? 'longterm-owner-review' : 'longterm-multi-owner',
                 responseLength, systemPrompt: request.systemPrompt,
                 providerConstraints: request.providerConstraints,
               });

@@ -55,7 +55,8 @@ import {
   saveSettingsDebounced,
   getCurrentChatId,
 } from '../../../../script.js';
-import { generateMemoryExtract, getMemoryProviderCapabilities, getMemoryRequestBudget } from './generate.js';
+import { generateMemoryExtract, getMemoryInputBudget, getMemoryProviderCapabilities, getMemoryRequestBudget } from './generate.js';
+import { confirmUncertainSupersessions } from './longterm-verification.js';
 import { applyPromptOverride, PROMPT_TASKS } from './prompt-config.js';
 import { getContext, extension_settings } from '../../../extensions.js';
 import { saveChatMetadata } from './catchup-transaction.js';
@@ -96,7 +97,6 @@ import { buildCanonicalRoster, buildStableRelationshipPair, canonicalizeNarrativ
 import {
   buildExtractionPrompt,
   buildLongtermConsolidationPrompt,
-  buildSupersessionConfirmPrompt,
   buildTriggerGenerationPrompt,
   buildRelationshipDeltaPrompt,
 } from './prompts.js';
@@ -234,33 +234,11 @@ async function verifyLongtermCandidates(candidates, existing) {
   // Batch-embed all candidates and existing memories in one API call.
   const { passed, superseded, confirmed, uncertain } = await batchVerify(filtered, existing);
 
-  // Method B: for pairs that scored above the same-topic threshold but had no
-  // state-change pattern, ask the model directly. Runs sequentially - Ollama
-  // serializes requests anyway and parallel calls risk OOM on 8GB VRAM.
-  for (const pair of uncertain) {
-    // Skip if a pattern already resolved this candidate as a supersession.
-    if (superseded.has(pair.candText)) continue;
-    try {
-      const prompt = buildSupersessionConfirmPrompt(pair.candObj.content, pair.existingContent);
-      const raw = await generateMemoryExtract(applyPromptOverride(prompt, PROMPT_TASKS.LONGTERM_EXTRACTION), { responseLength: 20 });
-      const answer = raw
-        .trim()
-        .toUpperCase()
-        .split(/\s/)[0]
-        .replace(/[^A-Z]/g, '');
-      if (answer === 'UPDATE') {
-        superseded.set(pair.candText, pair.existingId);
-        smLog(
-          `[Smart Memory Enhanced] Method B supersession: "${pair.candObj.content.slice(0, 60)}" replaces id ${pair.existingId}`,
-        );
-      }
-    } catch (err) {
-      // Non-fatal: if B fails, the candidate is treated as a new independent memory.
-      smLog(
-        `[Smart Memory Enhanced] Method B confirmation failed for "${pair.candText.slice(0, 60)}": ${err.message}`,
-      );
-    }
-  }
+  await confirmUncertainSupersessions(uncertain, superseded, {
+    generate: generateMemoryExtract, inputBudget: getMemoryInputBudget,
+    preparePrompt: (prompt) => applyPromptOverride(prompt, PROMPT_TASKS.LONGTERM_EXTRACTION),
+    onFailure: (error) => smLog('[Smart Memory Enhanced] Supersession confirmation failed:', error.name),
+  });
 
   const verified = filtered.filter((m) =>
     passed.has(
@@ -1566,6 +1544,7 @@ export async function extractAndStoreMemories(characterName, recentMessages, sta
           providerRequestSent = true;
           response = await pipeline.executeSelectedAction('dispatch_provider_request',
             async () => generateMemoryExtract(primaryProviderRequest.prompt, {
+              task: 'longterm-extraction',
               responseLength,
               systemPrompt: primaryProviderRequest.systemPrompt,
               providerConstraints: primaryProviderRequest.providerConstraints,
