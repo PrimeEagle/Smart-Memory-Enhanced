@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.127] - 2026-12-29
+
+- Fixed Memorize Chat Resume for split Long-Term requests. The parent now aggregates its saved children instead of sending the original request again. Resume skips completed children and Session work, requests only missing owners, and preserves each child's request limit.
+- Recovery verifies the saved child identities and source windows before dispatch. An exhausted child can be reviewed locally against its own messages without another provider request.
+- Added reload tests for partial owner coverage, completed siblings, exhausted budgets, invalid partitions, and checkpoint advancement.
+
 ## [0.9.126] - 2026-12-29
 
 - Memorize Chat stages redundant reply receipts and pre-write owner heartbeats when the matching reply or persistence plan is already durable. Progress-only callbacks avoid copying the entire metadata journal.

@@ -152,6 +152,7 @@ import { applyProviderCompletion as applyAtomicProviderCompletion,
   ensureMemorizeExecutionAggregate, recordMemorizeActionReceipt, applyOwnerReview }
   from './memorize-execution-kernel.js';
 import { prepareOwnerReview, REVIEW_EXHAUSTED_OWNERS } from './exhausted-owner-review.js';
+import { resolveLongtermLeafWindow } from './longterm-recovery-tree.js';
 import { createMemorizeProviderProfile, recordMemorizeProviderOutcome }
   from './memorize-provider-policy.js';
 import { commitMemorizeUnitOfWork, markMemorizeRecordsApplied,
@@ -306,8 +307,8 @@ import {
 } from './shortterm-recovery-utils.js';
 
 const SME_BUILD_IDENTITY = Object.freeze({
-  extension_version: '0.9.126',
-  build_fingerprint: 'sme-v0.9.126-checkpoint-live-diagnostics-r1',
+  extension_version: '0.9.127',
+  build_fingerprint: 'sme-v0.9.127-longterm-child-recovery-r1',
   recovery_schema_version: SHORTTERM_RECOVERY_SCHEMA_VERSION,
   loaded_module_schema_versions: Object.freeze({
     shortterm_recovery: SHORTTERM_RECOVERY_SCHEMA_VERSION,
@@ -6489,18 +6490,21 @@ export function bindSettingsUI(ctrl) {
         updateActivePageMarker(checkpoint, 'source_extraction', 'in_flight');
 
         if (ownerReview) {
-          if (!replayLongterm || ownerReview.leaf_id !== priorLongtermObligation?.obligation_id) {
+          const reviewWindow = resolveLongtermLeafWindow(authoritativeLedger,
+            priorLongtermObligation?.obligation_id, ownerReview.leaf_id, chunk);
+          if (!replayLongterm || !reviewWindow) {
             throw Object.assign(new Error('The pending obligation changed during owner review.'), {
               code: 'SME_OWNER_REVIEW_NOT_VERIFIED', sme_recovery_blocked: true,
             });
           }
           const result = await runLeasedPersistence('local_owner_review', () => {
             const applied = applyOwnerReview(checkpoint.run_manifest.obligation_ledger,
-              ownerReview, chunk, approvedOwners);
+              ownerReview, reviewWindow, approvedOwners);
             if (applied.status !== 'applied') throw Object.assign(new Error('Owner evidence changed before commit.'), {
               code: 'SME_OWNER_REVIEW_NOT_VERIFIED', sme_recovery_blocked: true,
             });
             checkpoint.run_manifest.obligation_ledger = applied.aggregate;
+            aggregateMemorizeObligationParents(applied.aggregate);
             checkpoint.run_manifest.execution_kernel_revision = applied.aggregate.execution_kernel.revision;
             reconcileProviderRecoveryWindowsFromLedger(catchUpContext.chatMetadata[META_KEY], applied.aggregate);
             checkpoint.updated_at = Date.now();
@@ -6561,6 +6565,8 @@ export function bindSettingsUI(ctrl) {
                       provider_await_point: commitProviderAwaitPoint,
                       obligation_event: applyAuthoritativeLifecycleEvent,
                       get_canonical_obligation: getCanonicalObligation,
+                      get_recovery_capsule: (id) => checkpoint.run_manifest.obligation_ledger
+                        .execution_kernel?.recovery_capsules?.[id] ?? null,
                     },
                   }),
                 },

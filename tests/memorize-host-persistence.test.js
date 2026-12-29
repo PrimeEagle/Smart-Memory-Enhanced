@@ -27,6 +27,7 @@ import { createLongtermOwnerEffectExecutor, createLongtermOwnerPersistencePlan }
 import { applyOwnerReview, createMemorizeExecutionAggregate, recordMemorizeActionReceipt,
   validateMemorizeExecutionAggregate } from '../memorize-execution-kernel.js';
 import { prepareOwnerReview, REVIEW_EXHAUSTED_OWNERS } from '../exhausted-owner-review.js';
+import { resolveLongtermLeafWindow } from '../longterm-recovery-tree.js';
 import { getMemorizeTiming } from '../memorize-timing.js';
 import { updateMemorizeControllerHeartbeat } from '../memorize-controller-heartbeat.js';
 import { confirmUncertainSupersessions } from '../longterm-verification.js';
@@ -1568,7 +1569,8 @@ for (const mode of ['no-update', 'coalesced-progress', 'coalesced-dispatch-failu
   'session-refusal', 'internal-session-retry-refusal', 'owner-dispute-resume',
   'internal-session-retry-invalid-json-citations', 'journal-reconciliation',
   'journal-reconciliation-verifier-duplicate',
-  'malformed-longterm-repartition', 'owner-coverage-resume', 'owner-no-update-resume', 'owner-budget-resume',
+  'malformed-longterm-repartition', 'split-resume', 'split-budget', 'split-completed',
+  'owner-coverage-resume', 'owner-no-update-resume', 'owner-budget-resume',
   'owner-exhausted-review', 'owner-local-review',
   'owner-invalid-citation-resume', 'owner-outside-citation-resume', 'owner-graceful-checkpoint', 'owner-reboot-recovery',
   'response-save-failure', 'response-saved-interruption', 'response-shape-replay',
@@ -1596,6 +1598,7 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
     : mode === 'journal-reconciliation' ? 'chunk reconciliation preserves real Long-Term and Session kernel acknowledgements through reload and export'
     : mode === 'journal-reconciliation-verifier-duplicate' ? 'duplicate-only Session reply retains rejection evidence without a write or an invented acceptance'
     : mode === 'malformed-longterm-repartition' ? 'malformed Long-Term parent needs no write and its committed children remain consistent after reload'
+    : mode.startsWith('split-') ? 'Long-Term split reload: ' + mode
     : mode === 'owner-coverage-resume' ? 'Long-Term reload requests only missing owners and settles prior malformed fragments'
     : mode === 'owner-no-update-resume' ? 'Long-Term exact no-update recovery closes the pending fragment without rewriting saved owners'
     : mode === 'owner-budget-resume' ? 'Long-Term exhausted leaf does not advertise Resume or dispatch, even as an original request'
@@ -1625,7 +1628,8 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
   let interruptSplit = interruptedBeforeSplit;
   const reconcileJournal = mode.startsWith('journal-reconciliation');
   const verifierDuplicate = mode === 'journal-reconciliation-verifier-duplicate';
-  const malformedLongTerm = mode === 'malformed-longterm-repartition';
+  const splitResume = mode.startsWith('split-');
+  const malformedLongTerm = mode === 'malformed-longterm-repartition' || splitResume;
   const producesRecord = mode === 'record' || mode === 'session-refusal' || internalRetry || responseBoundary || repartition || reconcileJournal;
   const logical_run_id = mode.startsWith('coalesced-') || mode === 'record' ? mode : 'real-longterm-first-chunk';
   let metadata = { active_catchup_run_id: logical_run_id,
@@ -1711,6 +1715,7 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
           return applyMemorizeLifecycleEvent(metadata.ledger, { ...transition, logical_run_id }, transition);
         })).value,
         get_canonical_obligation: (id) => metadata.ledger.obligations[id],
+        get_recovery_capsule: (id) => metadata.ledger.execution_kernel.recovery_capsules[id],
         action_receipt: async (detail) => {
           const { phase } = detail;
           if (coalesced) return (await persist(() => {
@@ -2038,10 +2043,20 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
     const writeFailure = new Error('scripted owner storage failure');
     const singleSourceRecovery = mode.startsWith('structural-ladder-unit-');
     const longtermMessages = singleSourceRecovery ? messages.slice(0, 12) : messages;
+    if (splitResume) {
+      globalThis.smeTestProviderCapabilities = { native_json_schema: true };
+      const session = { logical_run_id, obligation_id: 'committed-session', tier: 'session',
+        owner: null, source_range: { start: 0, end: 19, message_count: 20 } };
+      applyMemorizeLifecycleEvent(metadata.ledger, session, { type: 'obligation_registered' });
+      applyMemorizeLifecycleEvent(metadata.ledger, session, {
+        type: 'leaf_coverage_completed', verified_coverage: true, explicit_no_update: true,
+      });
+    }
     const runLongterm = (page, action) => extractAndStoreMultiOwnerMemories(['A', 'B'], longtermMessages, null, {
+      shouldStopBeforeNextAction: () => splitResume && !page && calls === 2,
       executionContext: makeExecutionContext(page, action),
       preparePersistencePlan: (owner, records) => {
-        assert.equal(producesRecord, true);
+        assert.ok(producesRecord || splitResume);
         assert.equal(owner, 'A');
         assert.equal(records.length, 1);
         const record = records[0];
@@ -2062,13 +2077,25 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
           await saveChatMetadata(context);
         },
       }),
-      provider: async () => {
+      provider: async (prompt, { providerConstraints }) => {
         calls++;
         if (malformedLongTerm) {
           const running = Object.values(saved.ledger.obligations).find((leaf) =>
             leaf.tier === 'longterm' && leaf.current_state === 'provider_running');
-          const ranges = [[0, 19], [0, 9], [10, 19]];
+          const recovering = splitResume && mode !== 'split-completed' && calls === 3;
+          if (splitResume) assert.deepEqual(providerConstraints.jsonSchema.properties.records.items.properties.owner.enum,
+            recovering ? ['B'] : ['A', 'B']);
+          const ranges = [[0, 19], [0, 9], ...(splitResume && mode !== 'split-completed' ? [[0, 9]] : []), [10, 19]];
           assert.deepEqual([running.source_range.start, running.source_range.end], ranges[calls - 1]);
+          if (splitResume && calls === 2 && mode !== 'split-completed') return JSON.stringify({
+            records: [{ owner: 'A', type: 'fact', content: 'A keeps a blue bicycle.',
+              source_indices: [1], importance: 2, expiration: 'permanent' }],
+            no_update_owners: [],
+          });
+          if (recovering) {
+            assert.match(prompt, /OWNER COVERAGE RECOVERY/);
+            return JSON.stringify({ records: [], no_update_owners: ['B'] });
+          }
           return calls === 1 ? 'malformed multi-owner reply' : didReply;
         }
         assert.equal(Object.values(saved.ledger.obligations)[0].current_state, 'provider_running');
@@ -2169,6 +2196,82 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
         failOwnerWrite = false;
         outcome = await runLongterm('owner-replay', 'apply_journaled_provider_completion');
       } else outcome = await run;
+      if (splitResume) {
+        assert.equal(outcome.kind, 'policy_paused');
+        assert.equal(calls, 2);
+        rollbackCatchUpTransaction(transaction);
+        metadata = structuredClone(saved);
+        context = { ...context, chatMetadata: { [META_KEY]: metadata } };
+        globalThis.smeTestExtractionContext = context;
+        transaction = beginCatchUpTransaction(context, { page_instance_id: 'page:split-reload' });
+        const root = Object.values(metadata.ledger.obligations).find(item => item.tier === 'longterm' && !item.parent_obligation_id);
+        const children = root.expected_child_obligation_ids.map(id => metadata.ledger.obligations[id]);
+        const first = children[0];
+        if (mode === 'split-budget') first.budget_state.transmitted_attempt_ids.push('prior-2', 'prior-3');
+        const checkpoint = { status: 'blocked_reconciliation_required', run_id: logical_run_id,
+          next_source_offset: 0,
+          run_manifest: { ...ensureCatchUpRunManifest({ run_id: logical_run_id }, { message_count: 20 }),
+            obligation_ledger: metadata.ledger } };
+        const before = { ...snapshotMemorizeResumeProgress({ checkpoint, ledger: metadata.ledger }),
+          action_handler_revision: 1 };
+        checkpoint.resume_progress = deriveMemorizeResumeProgress(before, before, { exact_blocker: 'kernel_action_mismatch' });
+        const { eligibility, authority } = evaluateCatchUpResumePreflight(checkpoint, metadata);
+        assert.equal(eligibility.eligible, true, JSON.stringify(eligibility));
+        assert.equal(authority.provider_call_permitted, mode !== 'split-budget');
+        const work = selectMemorizeSourceTierWork(metadata.ledger, { start: 0, end: 19 }, ['longterm', 'session']);
+        assert.equal(work.longterm.obligation.next_eligible_action, 'aggregate_completed_children');
+        assert.equal(work.session.dispatch, false);
+        assert.equal(work.session.obligation.safely_committed, true);
+        const pending = mode === 'split-completed' ? children[1] : first;
+        assert.deepEqual(resolveLongtermLeafWindow(metadata.ledger, root.obligation_id,
+          pending.obligation_id, messages), mode === 'split-completed' ? messages.slice(10) : messages.slice(0, 10));
+        assert.equal(resolveLongtermLeafWindow(metadata.ledger, root.obligation_id, pending.obligation_id,
+          [{ ...messages[0], mes: 'changed' }, ...messages.slice(1)]), null);
+        const originalFingerprint = children[1].source_fingerprint;
+        children[1].source_fingerprint = 'invalid';
+        assert.equal(evaluateCatchUpResumePreflight(checkpoint, metadata).eligibility.eligible, false);
+        await assert.rejects(runLongterm('invalid-child', 'aggregate_completed_children'),
+          { code: 'SME_LONGTERM_CHILD_SOURCE_MISMATCH' });
+        assert.equal(calls, 2);
+        children[1].source_fingerprint = originalFingerprint;
+        const result = await runLongterm('split-reload', 'aggregate_completed_children');
+        if (mode === 'split-budget') {
+          assert.equal(eligibility.next_eligible_action, REVIEW_EXHAUSTED_OWNERS);
+          assert.equal(result.kind, 'policy_paused');
+          assert.equal(result.reason_code, 'logical_obligation_attempt_budget_exhausted');
+          assert.equal(first.budget_state.transmitted_attempt_ids.length, 3);
+          assert.equal(calls, 2);
+          const window = resolveLongtermLeafWindow(metadata.ledger, root.obligation_id, first.obligation_id, messages);
+          const review = prepareOwnerReview(metadata.ledger, first.obligation_id, window);
+          assert.ok(review);
+          const reviewed = applyOwnerReview(metadata.ledger, review, window,
+            review.decisions.filter(item => item.needs_confirmation).map(item => item.owner));
+          assert.equal(reviewed.status, 'applied');
+          metadata.ledger = reviewed.aggregate;
+          aggregateMemorizeObligationParents(metadata.ledger);
+          assert.equal(metadata.ledger.obligations[root.obligation_id].checkpoint_eligible, false);
+          assert.equal(metadata.ledger.obligations[first.obligation_id].checkpoint_eligible, true);
+          assert.equal(calls, 2);
+          return;
+        }
+        assert.equal(result.kind, 'complete');
+        assert.equal(calls, mode === 'split-completed' ? 3 : 4);
+        assert.deepEqual([root, ...children].map(item =>
+          metadata.ledger.obligations[item.obligation_id].budget_state.transmitted_attempt_ids.length),
+        [1, mode === 'split-completed' ? 1 : 2, 1]);
+        assert.equal(projectMemorizeObligationLedger(metadata.ledger).invariants.valid, true);
+        assert.equal(metadata.ledger.obligations[root.obligation_id].checkpoint_eligible, true);
+        metadata.catch_up_checkpoint = checkpoint;
+        checkpoint.run_manifest.obligation_ledger = metadata.ledger;
+        stageMemorizeSourceCheckpoint(checkpoint, {
+          source_message_count: 20, chunk_size: 20, enabled_tiers: ['longterm', 'session'],
+        });
+        await saveChatMetadata(context);
+        await commitCatchUpTransaction(transaction);
+        assert.equal(saved.catch_up_checkpoint.next_source_offset, 20);
+        assert.equal(saved.saved_records?.length ?? 0, mode === 'split-completed' ? 0 : 1);
+        return;
+      }
       if (mode === 'coalesced-progress') {
         const counts = getMemorizeTiming(logical_run_id).checkpoint_callbacks;
         assert.equal(counts.memorize_action_receipt.saved, 0);

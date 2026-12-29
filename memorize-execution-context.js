@@ -59,6 +59,7 @@ export function createMemorizeExecutionContext(input = {}) {
       automatic_recovery_boundary: input.hooks?.automatic_recovery_boundary ?? noopAsync,
       automatic_recovery_completed: input.hooks?.automatic_recovery_completed ?? noopAsync,
       get_canonical_obligation: input.hooks?.get_canonical_obligation ?? noopLookup,
+      get_recovery_capsule: input.hooks?.get_recovery_capsule ?? noopLookup,
     }),
   });
 }

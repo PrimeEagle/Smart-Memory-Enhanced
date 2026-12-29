@@ -1,4 +1,5 @@
 import { projectMemorizeObligationLedger } from './memorize-obligation-ledger.js';
+import { hasLongtermChildRoute } from './longterm-recovery-tree.js';
 import {
   latestMemorizeActionReceipt,
   selectLocalRecoveryAction,
@@ -29,7 +30,9 @@ export function snapshotMemorizeResumeProgress({ checkpoint = null, ledger = nul
     exact_action: selectLocalRecoveryAction(canonicalLedger, pending)
       ?? canonicalizeMemorizeKernelAction(pending?.next_eligible_action) ?? null,
     raw_obligation_action: pending?.next_eligible_action ?? null,
-    action_handler_revision: MEMORIZE_ACTION_HANDLER_REVISION,
+    // Only the child route changed. Unrelated no-progress guards remain valid.
+    action_handler_revision: hasLongtermChildRoute(canonicalLedger, pending)
+      ? MEMORIZE_ACTION_HANDLER_REVISION + 1 : MEMORIZE_ACTION_HANDLER_REVISION,
     action_receipt_count: receipts.length,
     latest_action_receipt_id: latestReceipt?.receipt_id ?? null,
     latest_action_receipt_phase: latestReceipt?.phase ?? null,

@@ -12,7 +12,7 @@ import { buildMultiOwnerLongtermPrompt, dispatchMultiOwnerLongtermBatch,
   from './multi-owner-longterm.js';
 import { buildStructuredMemoryProviderRequest, parseStructuredMemoryResponse }
   from './malformed-output-recovery.js';
-import { sourceRange, sourceWindowFingerprint, makeExtractionPreflight }
+import { sourceRange, sourceWindowFingerprint, makeExtractionPreflight, recoveryLeafId }
   from './extraction-window-utils.js';
 import { providerConfigurationSignature, finishProviderAttempt }
   from './provider-attempt-audit.js';
@@ -31,6 +31,9 @@ import { createMemorizeTierOutcome } from './memorize-tier-outcome.js';
 import { assignCandidateIdentity, candidateIdentityOf } from './candidate-identity.js';
 import { executeEffectPlanAggregate, validateEffectPlanAggregate }
   from './runtime-effect-executor.js';
+import { orderedLongtermChildren, materializeLongtermChildren } from './longterm-recovery-tree.js';
+import { selectMemorizeRecoveryAction } from './memorize-recovery-capsule.js';
+import { assessMemorizeProviderDispatch, countMemorizeLeafTransmissions } from './memorize-provider-policy.js';
 import { assertSerializableDomain } from './serializable-domain.js';
 import { classifyProviderTransportFailure } from './provider-dispatch-boundary.js';
 
@@ -125,6 +128,151 @@ export async function extractAndStoreMultiOwnerMemories(
   };
   let operationContext = createMemorizeOperationContext(operationContextInput);
   const fail = (error) => attachMemorizeOperationContext(error, operationContext);
+
+  const runChildren = async (parent, physicalProviderRequests = 0) => {
+    const invalidTree = () => fail(Object.assign(new Error('Invalid Long-Term recovery partition or child action'), {
+      code: 'SME_LONGTERM_CHILD_SOURCE_MISMATCH', sme_recovery_blocked: true,
+    }));
+    const depth = Number(execution.recovery.malformed_depth ?? 0);
+    if (depth >= 8 || parent?.obligation_id !== pipeline.leafObligationId
+      || parent.next_eligible_action !== 'aggregate_completed_children') throw invalidTree();
+    const parentAttemptId = parent.provider_attempt_lineage?.at(-1);
+    const graph = new Map(await Promise.all(parent.expected_child_obligation_ids.map(async id =>
+      [id, await execution.hooks.get_canonical_obligation(id, parent.logical_run_id)])));
+    const descriptors = orderedLongtermChildren(parent, id => graph.get(id));
+    const children = materializeLongtermChildren(parent, descriptors, sourceMessages);
+    if (!children || descriptors.some(child => child.obligation_id !== recoveryLeafId(
+      pipeline.rootObligationId, child.source_range, child.source_fingerprint))) throw invalidTree();
+    let schedule;
+    try {
+      schedule = await createMemorizeRecoveryScheduler().run({
+      tasks: children,
+      keyOf: (child) => {
+        const childRange = sourceRange(child);
+        return `longterm:multi:${childRange.start}-${childRange.end}:${sourceWindowFingerprint(child)}`;
+      },
+      shouldSkip: async (child, { index }) => {
+        const canonical = descriptors[index];
+        return canonical.checkpoint_eligible === true
+          ? { skip: true, terminal: true } : { skip: false };
+      },
+      execute: async (child, { index }) => {
+        const childRange = sourceRange(child);
+        const childFingerprint = sourceWindowFingerprint(child);
+        const saved = descriptors[index];
+        const capsule = await execution.hooks.get_recovery_capsule(saved.obligation_id);
+        const action = saved.next_eligible_action;
+        const initialAction = selectMemorizeRecoveryAction(action, capsule)?.next_action ?? action;
+        let childOwnerCoverage = capsule?.owner_coverage ?? null;
+        if (saved.current_state === 'blocked'
+          || (capsule && (capsule.logical_run_id !== saved.logical_run_id
+            || capsule.obligation_leaf_id !== saved.obligation_id
+            || capsule.source_fingerprint !== saved.source_fingerprint))
+          || !['dispatch_provider_request', 'recover_missing_owner_coverage',
+            'apply_journaled_provider_completion', 'aggregate_completed_children'].includes(initialAction)
+          || (initialAction === 'recover_missing_owner_coverage'
+            && (!childOwnerCoverage?.owners_requiring_recovery?.length
+              || childOwnerCoverage.owners_requiring_recovery.some(owner => !owners.includes(owner))))) {
+          throw invalidTree();
+        }
+        if (['dispatch_provider_request', 'recover_missing_owner_coverage'].includes(initialAction)) {
+          const policy = assessMemorizeProviderDispatch(metadata?.catch_up_checkpoint?.run_manifest?.provider_profile ?? {}, {
+            leaf_attempt_count: countMemorizeLeafTransmissions(saved, metadata?.live_memory_health?.provider_attempt_audit),
+          });
+          if (!policy.allowed) return { committed: false, reason_code: policy.reason_code };
+        }
+        let childAdded = 0;
+        const childSchedule = await createMemorizeRecoveryScheduler().runOutcomes({
+          initial_action: initialAction,
+          maximum_attempts: Math.max(1, Number(settings.provider_max_retries ?? 5) + 1),
+          cancelled: options.shouldStopBeforeNextAction,
+          execute: async ({ action, attempt_index: recoveryAttempt }) => {
+            const childOwners = childOwnerCoverage?.owners_requiring_recovery?.length
+              ? childOwnerCoverage.owners_requiring_recovery : owners;
+            const outcome = await extractAndStoreMultiOwnerMemories(childOwners, child, statusFn, {
+              ...options, liveHealth: null, priorOwnerCoverage: childOwnerCoverage,
+              executionContext: extendMemorizeExecutionContext(execution, {
+                provider: {
+                  root_obligation_id: pipeline.rootObligationId,
+                  root_source_range: execution.provider.root_source_range ?? range,
+                  root_source_fingerprint: execution.provider.root_source_fingerprint
+                    ?? sourceFingerprint,
+                  parent_obligation_id: pipeline.leafObligationId,
+                  parent_attempt_id: parentAttemptId,
+                  request_kind: action === 'recover_missing_owner_coverage'
+                    ? 'multi_owner_recovery' : 'malformed_repartition_child',
+                  selected_recovery_action: action,
+                  changed_recovery_dimensions: action === 'recover_missing_owner_coverage'
+                    ? ['missing_owner_subset', 'citation_first_owner_contract', `recovery_pass_${recoveryAttempt}`]
+                    : ['source_range', 'multi_owner_contract_size'],
+                  resumed_pending_obligation: action !== 'dispatch_provider_request',
+                  root_obligation_state: null,
+                },
+                recovery: { malformed_depth: depth + 1 },
+              }),
+              source_range: childRange,
+              source_fingerprint: childFingerprint,
+            });
+            childOwnerCoverage = outcome.owner_coverage ?? childOwnerCoverage;
+            physicalProviderRequests += Number(outcome.value?.physical_provider_requests ?? 0);
+            childAdded += Number(outcome.value?.added ?? 0);
+            return outcome;
+          },
+        });
+        return { committed: childSchedule.decision === 'commit_obligation',
+          added: childAdded, outcome: childSchedule.outcome,
+          reason_code: childSchedule.reason_code };
+      },
+      onCommitted: async (child, { key }) => {
+        const childRange = sourceRange(child);
+        await execution.hooks.recovery_child_completed({
+          key, tier: 'longterm', owner: OWNER_SCOPE,
+          source_start_index: childRange.start,
+          source_end_index: childRange.end,
+          message_count: childRange.message_count,
+          source_fingerprint: sourceWindowFingerprint(child),
+          root_obligation_id: pipeline.rootObligationId,
+          parent_obligation_id: pipeline.leafObligationId,
+          depth: depth + 1,
+          split_reason: 'malformed_multi_owner_contract',
+          provider_parent_attempt_id: parentAttemptId,
+        });
+      },
+      });
+    } catch (error) {
+      healthFinish({ terminal_health: 'recovery_failure',
+      provider_outcome: 'multi_owner_repartition_incomplete',
+      parser_outcome: 'repartition_child_pending', persistence: 'partial_valid_records_saved',
+      attention_reason_codes: [error?.sme_reason_code ?? error?.code
+        ?? 'multi_owner_repartition_failure'] });
+      throw fail(error);
+    }
+    if (schedule.completed) {
+      await pipeline.emitLifecycleEvent('parent_children_completed', {
+        persistence_result: 'committed_children', coverage_result: 'safely_committed',
+      });
+      pipeline.recordCompletedCoverage('malformed_multi_owner_repartition_recovered');
+      healthFinish({ terminal_health: 'completed_repartitioned',
+        provider_outcome: 'malformed_multi_owner_repartition_recovered',
+        parser_outcome: 'repartitioned', persistence: 'saved' });
+      return createMemorizeTierOutcome({ kind: 'complete',
+        reason_code: 'malformed_multi_owner_repartition_recovered',
+        value: { status: 'completed_repartitioned', added: schedule.added,
+          owners: {}, physical_provider_requests: physicalProviderRequests,
+          root_obligation_id: pipeline.rootObligationId } });
+    }
+    return createMemorizeTierOutcome({ kind: 'policy_paused',
+      reason_code: schedule.pause_reason ?? 'malformed_multi_owner_recovery_incomplete',
+      next_action: 'aggregate_completed_children', provider_call_required: false,
+      value: { root_obligation_id: pipeline.rootObligationId },
+      evidence: { next_task_key: schedule.next_task_key,
+        unattempted_task_keys: schedule.unattempted_task_keys } });
+  };
+  const savedParent = execution.controller.lifecycle_required ? await pipeline.getCanonicalObligation() : null;
+  if (savedParent?.expected_child_obligation_ids?.length) {
+    pipeline.requireSelectedAction('aggregate_completed_children');
+    return runChildren(savedParent);
+  }
   healthUpdate({ preflight: { ...preflight, usable_input_budget: preflight.usable_input_tokens },
     owner_scope: { mode: 'multi_owner', owner_count: owners.length } });
   if (!preflight.fits) throw fail(pipeline.contextOverflowError());
@@ -302,7 +450,7 @@ export async function extractAndStoreMultiOwnerMemories(
         const childRange = sourceRange(child);
         const childFingerprint = sourceWindowFingerprint(child);
         return {
-          obligation_id: `${pipeline.rootObligationId}:leaf:${childRange.start}-${childRange.end}:${childFingerprint}`,
+          obligation_id: recoveryLeafId(pipeline.rootObligationId, childRange, childFingerprint),
           tier: 'longterm', owner: OWNER_SCOPE,
           source_range: childRange, source_fingerprint: childFingerprint,
         };
@@ -311,112 +459,7 @@ export async function extractAndStoreMultiOwnerMemories(
         children: childDescriptors,
         exact_reason_code: 'malformed_multi_owner_contract_repartitioned',
       });
-      let schedule;
-      try {
-        schedule = await createMemorizeRecoveryScheduler().run({
-        tasks: children,
-        keyOf: (child) => {
-          const childRange = sourceRange(child);
-          return `longterm:multi:${childRange.start}-${childRange.end}:${sourceWindowFingerprint(child)}`;
-        },
-        completedKeys: execution.recovery.completed_child_keys,
-        shouldSkip: async (child) => {
-          const childRange = sourceRange(child);
-          const childId = `${pipeline.rootObligationId}:leaf:${childRange.start}-${childRange.end}:${sourceWindowFingerprint(child)}`;
-          const canonical = await execution.hooks.get_canonical_obligation(
-            childId, metadata?.active_catchup_run_id ?? null);
-          return canonical?.checkpoint_eligible === true
-            ? { skip: true, terminal: true } : { skip: false };
-        },
-        execute: async (child) => {
-          const childRange = sourceRange(child);
-          const childFingerprint = sourceWindowFingerprint(child);
-          let childOwnerCoverage = null;
-          let childAdded = 0;
-          const childSchedule = await createMemorizeRecoveryScheduler().runOutcomes({
-            maximum_attempts: Math.max(1, Number(settings.provider_max_retries ?? 5) + 1),
-            cancelled: options.shouldStopBeforeNextAction,
-            execute: async ({ action, attempt_index: recoveryAttempt }) => {
-              const childOwners = childOwnerCoverage?.owners_requiring_recovery?.length
-                ? childOwnerCoverage.owners_requiring_recovery : owners;
-              const outcome = await extractAndStoreMultiOwnerMemories(childOwners, child, statusFn, {
-                ...options, liveHealth: null, priorOwnerCoverage: childOwnerCoverage,
-                executionContext: extendMemorizeExecutionContext(execution, {
-                  provider: {
-                    root_obligation_id: pipeline.rootObligationId,
-                    root_source_range: execution.provider.root_source_range ?? range,
-                    root_source_fingerprint: execution.provider.root_source_fingerprint
-                      ?? sourceFingerprint,
-                    parent_obligation_id: pipeline.leafObligationId,
-                    parent_attempt_id: attempt?.attempt_id,
-                    request_kind: action === 'recover_missing_owner_coverage'
-                      ? 'multi_owner_recovery' : 'malformed_repartition_child',
-                    selected_recovery_action: action === 'recover_missing_owner_coverage'
-                      ? action : 'dispatch_provider_request',
-                    changed_recovery_dimensions: action === 'recover_missing_owner_coverage'
-                      ? ['missing_owner_subset', 'citation_first_owner_contract', `recovery_pass_${recoveryAttempt}`]
-                      : ['source_range', 'multi_owner_contract_size'],
-                    resumed_pending_obligation: action === 'recover_missing_owner_coverage',
-                    root_obligation_state: null,
-                  },
-                  recovery: { malformed_depth: depth + 1 },
-                }),
-                source_range: childRange,
-                source_fingerprint: childFingerprint,
-              });
-              childOwnerCoverage = outcome.owner_coverage ?? childOwnerCoverage;
-              childAdded += Number(outcome.value?.added ?? 0);
-              return outcome;
-            },
-          });
-          return { committed: childSchedule.decision === 'commit_obligation',
-            added: childAdded, outcome: childSchedule.outcome,
-            reason_code: childSchedule.reason_code };
-        },
-        onCommitted: async (child, { key }) => {
-          const childRange = sourceRange(child);
-          await execution.hooks.recovery_child_completed({
-            key, tier: 'longterm', owner: OWNER_SCOPE,
-            source_start_index: childRange.start,
-            source_end_index: childRange.end,
-            message_count: childRange.message_count,
-            source_fingerprint: sourceWindowFingerprint(child),
-            root_obligation_id: pipeline.rootObligationId,
-            parent_obligation_id: pipeline.leafObligationId,
-            depth: depth + 1,
-            split_reason: 'malformed_multi_owner_contract',
-            provider_parent_attempt_id: attempt?.attempt_id,
-          });
-        },
-        });
-      } catch (error) {
-        healthFinish({ terminal_health: 'recovery_failure',
-        provider_outcome: 'multi_owner_repartition_incomplete',
-        parser_outcome: 'repartition_child_pending', persistence: 'partial_valid_records_saved',
-        attention_reason_codes: [error?.sme_reason_code ?? error?.code
-          ?? 'multi_owner_repartition_failure'] });
-        throw fail(error);
-      }
-      if (schedule.completed) {
-        await pipeline.emitLifecycleEvent('parent_children_completed', {
-          persistence_result: 'committed_children', coverage_result: 'safely_committed',
-        });
-        pipeline.recordCompletedCoverage('malformed_multi_owner_repartition_recovered');
-        healthFinish({ terminal_health: 'completed_repartitioned',
-          provider_outcome: 'malformed_multi_owner_repartition_recovered',
-          parser_outcome: 'repartitioned', persistence: 'saved' });
-        return createMemorizeTierOutcome({ kind: 'complete',
-          reason_code: 'malformed_multi_owner_repartition_recovered',
-          value: { status: 'completed_repartitioned', added: schedule.added,
-            owners: {}, physical_provider_requests: physicalProviderRequests + schedule.executed,
-            root_obligation_id: pipeline.rootObligationId } });
-      }
-      return createMemorizeTierOutcome({ kind: 'policy_paused',
-        reason_code: schedule.pause_reason ?? 'malformed_multi_owner_recovery_incomplete',
-        next_action: 'dispatch_provider_request', provider_call_required: true,
-        value: { root_obligation_id: pipeline.rootObligationId },
-        evidence: { next_task_key: schedule.next_task_key,
-          unattempted_task_keys: schedule.unattempted_task_keys } });
+      return runChildren(await pipeline.getCanonicalObligation(), physicalProviderRequests);
     }
     healthFinish({ terminal_health: 'paused_resumable',
       provider_outcome: 'malformed_multi_owner_contract',

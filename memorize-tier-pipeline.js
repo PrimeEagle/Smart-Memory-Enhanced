@@ -1,4 +1,5 @@
 import { beginProviderAttempt, markProviderAttemptDispatched } from './provider-attempt-audit.js';
+import { recoveryLeafId } from './extraction-window-utils.js';
 import { assessMemorizeProviderDispatch, countMemorizeLeafTransmissions, createMemorizeProviderProfile }
   from './memorize-provider-policy.js';
 import { acknowledgeJournalTransition, createMemorizeLifecycleIdentity,
@@ -78,7 +79,7 @@ export function createMemorizeTierPipeline(input) {
   const parentObligationId = isRecoveryLeaf
     ? execution.provider.parent_obligation_id ?? rootObligationId : null;
   const leafObligationId = isRecoveryLeaf
-    ? `${rootObligationId}:leaf:${range.start}-${range.end}:${sourceFingerprint}`
+    ? recoveryLeafId(rootObligationId, range, sourceFingerprint)
     : rootObligationId;
   const coverageBase = Object.freeze({
     range_id: rangeId,

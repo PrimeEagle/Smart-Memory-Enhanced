@@ -209,6 +209,10 @@ export function sourceRange(messages = []) {
   };
 }
 
+export function recoveryLeafId(rootId, range, fingerprint) {
+  return `${rootId}:leaf:${range.start}-${range.end}:${fingerprint}`;
+}
+
 /** Non-reversible fingerprint proving an exact ordered recovery source range. */
 export function sourceWindowFingerprint(messages = []) {
   let hash = 2166136261;

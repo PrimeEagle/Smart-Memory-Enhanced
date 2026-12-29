@@ -4,6 +4,7 @@ import { cloneSerializableDomain } from './serializable-domain.js';
 import { createUnresolvedObligationSummary } from './memorize-domain-dtos.js';
 import { deriveMemorizeRecoveryAuthority, selectMemorizeResumePreflight } from './memorize-recovery-authority.js';
 import { isActiveMemorizeCheckpoint } from './memorize-controller-heartbeat.js';
+import { hasLongtermChildRoute } from './longterm-recovery-tree.js';
 
 export const CATCH_UP_RUN_MANIFEST_SCHEMA_VERSION = 3;
 
@@ -13,8 +14,9 @@ export function normalizeCatchUpCheckpoint(checkpoint) {
   if (!isActiveMemorizeCheckpoint(checkpoint.status)
     && !['awaiting_manual_resume', 'blocked_recovery_change_required'].includes(checkpoint.status)) {
     const ledger = checkpoint.run_manifest?.obligation_ledger;
+    const pending = projectMemorizeObligationLedger(ledger).next_eligible_obligation;
     if (checkpoint.status !== 'blocked_reconciliation_required'
-      || !selectLocalRecoveryAction(ledger, projectMemorizeObligationLedger(ledger).next_eligible_obligation)) return null;
+      || (!selectLocalRecoveryAction(ledger, pending) && !hasLongtermChildRoute(ledger, pending))) return null;
   }
   const total = Number(checkpoint.run_manifest?.source_window?.message_count);
   const offset = Number(checkpoint.next_source_offset);
