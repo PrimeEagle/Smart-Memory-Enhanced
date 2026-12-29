@@ -69,8 +69,14 @@ export function deriveMemorizeRecoveryAuthority(input = {}) {
   const transaction = input.transaction_lifecycle ?? null;
   const physicalRunning = (providerAudit?.recent_attempts ?? [])
     .filter((attempt) => attempt?.terminal_outcome === 'running');
-  const liveController = heartbeat?.terminal === false
-    && Boolean(heartbeat?.controller_invocation_id);
+  const live = input.live_transaction;
+  const liveController = heartbeat?.terminal === false && Boolean(heartbeat.controller_invocation_id)
+    && (!input.checkpoint || (live?.state === 'active'
+      && live.transaction_id === transaction?.transaction_id
+      && live.transaction_id === heartbeat.active_transaction_id
+      && live.owner?.controller_instance_id === heartbeat.controller_invocation_id
+      && live.owner?.logical_run_id === ledger?.logical_run_id
+      && live.owner?.page_instance_id === heartbeat.page_instance_id));
   const ownedRunning = physicalRunning.filter((attempt) => liveController
     && attempt.controller_instance_id
     && attempt.controller_instance_id === heartbeat.controller_invocation_id);
@@ -131,7 +137,7 @@ export function deriveMemorizeRecoveryAuthority(input = {}) {
   // The foundational eligibility model is fail-closed.  No later projection
   // may advertise Resume when it found an invariant, active-runtime, or
   // transaction blocker for the same canonical state.
-  if (base.eligible !== true && !['no_pending_resume_obligation'].includes(base.reason_code)) {
+  if (!liveController && base.eligible !== true && !['no_pending_resume_obligation'].includes(base.reason_code)) {
     blockers.push({
       reason_code: base.reason_code ?? 'base_resume_eligibility_rejected',
       evidence: base.invariant_violations ?? null,
@@ -186,7 +192,7 @@ export function deriveMemorizeRecoveryAuthority(input = {}) {
     ...(exactAction === REVIEW_EXHAUSTED_OWNERS ? { review_owners: [...ledger.execution_kernel
       .recovery_capsules[pending.obligation_id].owner_coverage.owners_requiring_recovery] } : {}),
     resume_eligible: eligible,
-    resume_blockers: blockers,
+    resume_blockers: liveController ? [] : blockers,
     provider_call_permitted: providerCallPermitted,
     source_traversal_pending: sourceTraversalPending,
     finalization_pending: finalizationPending,

@@ -139,6 +139,7 @@ export function getMemorizeTiming(runId) {
   return {
     scope: 'current_page_logical_run', totals_may_overlap: true,
     staged_progress_updates: scope.staged,
+    checkpoint_callbacks: snapshotTotals(scope.checkpoints ?? {}),
     long_wait_count: scope.longWaitCount ?? 0,
     long_waits: (scope.longWaits ?? []).map((item) => ({
       ...item, source_range: item.source_range ? { ...item.source_range } : null,

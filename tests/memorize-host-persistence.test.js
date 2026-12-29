@@ -28,6 +28,7 @@ import { applyOwnerReview, createMemorizeExecutionAggregate, recordMemorizeActio
   validateMemorizeExecutionAggregate } from '../memorize-execution-kernel.js';
 import { prepareOwnerReview, REVIEW_EXHAUSTED_OWNERS } from '../exhausted-owner-review.js';
 import { getMemorizeTiming } from '../memorize-timing.js';
+import { updateMemorizeControllerHeartbeat } from '../memorize-controller-heartbeat.js';
 import { confirmUncertainSupersessions } from '../longterm-verification.js';
 import { prepareMemorizeUnitOfWork, markMemorizeRecordsApplied, commitMemorizeUnitOfWork } from '../memorize-unit-of-work.js';
 import { settleMemorizeTransactionCheckpoint } from '../memorize-transaction-settlement.js';
@@ -608,6 +609,43 @@ test('transient provider backoff and the minimum wait run concurrently, not in s
     boundedTransportSettings.provider_request_delay_ms = 0;
     rollbackCatchUpTransaction(tx);
     delete globalThis.smeTestBoundedHostCall;
+  }
+});
+
+test('live export isolates the resumed controller and does not treat a saved heartbeat as live after reload', () => {
+  const run = 'live-resume';
+  const ledger = createMemorizeExecutionAggregate(run);
+  const checkpoint = { run_id: run, status: 'in_progress', next_source_offset: 40,
+    run_manifest: { ...ensureCatchUpRunManifest({ run_id: run }, { message_count: 100 }), obligation_ledger: ledger },
+    transaction_lifecycle: { state: 'active', transaction_id: 'tx' } };
+  const metadata = { catch_up_checkpoint: checkpoint, live_memory_health: { provider_attempt_audit: {
+    recent_attempts: [{ attempt_id: 'a', controller_instance_id: 'new', terminal_outcome: 'running' }],
+  } } };
+  const tx = { state: 'active', transaction_id: 'tx', owner: {
+    logical_run_id: run, controller_instance_id: 'new', page_instance_id: 'page',
+  } };
+  updateMemorizeControllerHeartbeat(checkpoint, { invocation_id: 'new', page_instance_id: 'page',
+    active_transaction: tx }, { await_point: 'provider_request', active_provider_attempt_id: 'a' });
+  const recovery = projectCatchUpRecoveryDiagnostics({ metadata, transactionState: tx });
+  assert.equal(recovery.authoritative_recovery.state, 'actively_running');
+  assert.equal(recovery.authoritative_recovery.transaction_repair_required, false);
+  assert.deepEqual(recovery.authoritative_recovery.orphaned_provider_attempt_ids, []);
+  const previous = { status: 'blocked', controller_exit: { reason_code: 'old_budget_error' },
+    root_error: { code: 'old_budget_error' } };
+  const report = selectDiagnosticsProjection({ completedRun: previous, current: {
+    catch_up_recovery: recovery, controller_heartbeat: checkpoint.controller_heartbeat,
+    controller_exit: previous.controller_exit,
+  } });
+  assert.equal(report.status, 'in_progress');
+  assert.equal(report.root_error, null);
+  assert.equal(report.previous_attempt.reason_code, 'old_budget_error');
+  assert.equal(report.committed_coverage.safely_committed_offset, 40);
+  assert.equal(report.resume.eligible, false);
+  assert.equal(previous.status, 'blocked');
+  for (const transactionState of [null, { ...tx, owner: { ...tx.owner, page_instance_id: 'wrong' } }]) {
+    const stale = projectCatchUpRecoveryDiagnostics({ metadata, transactionState });
+    assert.equal(stale.authoritative_recovery.transaction_repair_required, true);
+    assert.deepEqual(stale.authoritative_recovery.orphaned_provider_attempt_ids, ['a']);
   }
 });
 
@@ -1589,7 +1627,7 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
   const verifierDuplicate = mode === 'journal-reconciliation-verifier-duplicate';
   const malformedLongTerm = mode === 'malformed-longterm-repartition';
   const producesRecord = mode === 'record' || mode === 'session-refusal' || internalRetry || responseBoundary || repartition || reconcileJournal;
-  const logical_run_id = 'real-longterm-first-chunk';
+  const logical_run_id = mode.startsWith('coalesced-') || mode === 'record' ? mode : 'real-longterm-first-chunk';
   let metadata = { active_catchup_run_id: logical_run_id,
     ledger: createMemorizeExecutionAggregate(logical_run_id) };
   let context = { chatId: 'longterm-test', groupId: 'group-test',
@@ -1622,10 +1660,11 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
     saved = proposed;
     return { ok: true };
   };
-  const coalesced = mode.startsWith('coalesced-');
-  let transaction = beginCatchUpTransaction(context, coalesced ? { logical_run_id: mode } : {});
-  const persist = (mutate, callback_type, phase) => mutateAndCheckpointCatchUpTransaction(transaction,
-    createCatchUpTransactionLease(transaction, { callback_type }), async () => {
+  const coalesced = mode.startsWith('coalesced-') || mode === 'record';
+  let transaction = beginCatchUpTransaction(context, coalesced ? { logical_run_id } : {});
+  const persist = (mutate, callback_type, phase, receipt) => mutateAndCheckpointCatchUpTransaction(transaction,
+    createCatchUpTransactionLease(transaction, { callback_type, obligation_id: receipt?.obligation_id,
+      provider_attempt_id: receipt?.attempt_id }), async () => {
       const result = mutate();
       await saveChatMetadata(context);
       return result;
@@ -1678,7 +1717,7 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
             const result = recordMemorizeActionReceipt(metadata.ledger, detail);
             metadata.ledger = result.aggregate;
             return result;
-          }, 'memorize_action_receipt', phase)).value;
+          }, 'memorize_action_receipt', phase, detail)).value;
           if (rejectReceipt && phase === 'provider_response_received') throw failure;
           if (injectResponseBoundary && mode === 'response-saved-interruption'
             && phase === 'provider_response_received'
@@ -1691,7 +1730,9 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
         },
         provider_await_point: async (detail) => {
           if (coalesced) await persist(() => { metadata.await_point = detail.await_point; },
-            'provider_await_point', detail.await_point);
+            'provider_await_point', detail.await_point, {
+              obligation_id: detail.child_obligation_id, attempt_id: detail.active_provider_attempt_id,
+            });
         },
         provider_completion_journal_updated: () => persist(() => null),
         provider_completion_command: async (command) => {
@@ -2035,9 +2076,9 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
           assert.equal(saved.await_point, 'provider_request');
           assert.deepEqual(saved.ledger.execution_kernel.action_receipts.map((r) => r.phase),
             ['action_selected', 'action_started', 'provider_attempt_registered', 'provider_request_started']);
-          const timing = getMemorizeTiming(mode);
+          const timing = getMemorizeTiming(logical_run_id);
           assert.equal(timing.staged_progress_updates, 5);
-          assert.equal(timing.totals.chat_save.count, 3);
+          assert.equal(timing.totals.chat_save.count, transaction.durableCheckpointCount);
           assert.ok(timing.totals.local_processing.count > 0);
           assert.equal(transaction.durableCheckpointCount, 3);
         }
@@ -2114,7 +2155,12 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
         const range = { start: 0, end: longtermMessages.length - 1 };
         assert.equal(selectMemorizeSourceTierWork(saved.ledger, range, ['longterm'])
           .longterm.obligation.next_eligible_action, 'apply_journaled_provider_completion');
-        assert.equal(loadCharacterEntityRegistry('A')[0].id, 'entity-bicycle');
+          assert.equal(loadCharacterEntityRegistry('A')[0].id, 'entity-bicycle');
+          if (coalesced) {
+            const counts = getMemorizeTiming(logical_run_id).checkpoint_callbacks;
+            assert.ok(counts.provider_await_point.staged > 1);
+            assert.equal(counts.provider_await_point.saved, 0);
+          }
         rollbackCatchUpTransaction(transaction);
         metadata = structuredClone(saved);
         context = { ...context, chatMetadata: { [META_KEY]: metadata } };
@@ -2123,6 +2169,12 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
         failOwnerWrite = false;
         outcome = await runLongterm('owner-replay', 'apply_journaled_provider_completion');
       } else outcome = await run;
+      if (mode === 'coalesced-progress') {
+        const counts = getMemorizeTiming(logical_run_id).checkpoint_callbacks;
+        assert.equal(counts.memorize_action_receipt.saved, 0);
+        assert.equal(counts.memorize_action_receipt.staged, 5);
+        assert.equal(saved.ledger.execution_kernel.action_receipts.at(-1).phase, 'provider_response_received');
+      }
       assert.equal(outcome.kind, producesRecord || malformedLongTerm ? 'complete' : 'complete_no_update');
       if (malformedLongTerm) {
         const result = reconcileMemorizeLifecycleFromJournal(metadata.ledger, {

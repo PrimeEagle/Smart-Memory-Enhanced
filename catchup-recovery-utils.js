@@ -551,7 +551,7 @@ export function reconcileCatchUpRecoverySummary(checkpointSummary, providerSumma
 }
 
 /** Shared by the button, the Resume handler, and live diagnostics. */
-export function evaluateCatchUpResumePreflight(checkpoint, metadata = {}, evaluateShortTerm) {
+export function evaluateCatchUpResumePreflight(checkpoint, metadata = {}, evaluateShortTerm, liveTransaction = null) {
   const authority = deriveMemorizeRecoveryAuthority({
     checkpoint,
     ledger: checkpoint?.run_manifest?.obligation_ledger,
@@ -559,6 +559,7 @@ export function evaluateCatchUpResumePreflight(checkpoint, metadata = {}, evalua
     provider_completion_journal: metadata.provider_completion_journal,
     controller_heartbeat: checkpoint?.controller_heartbeat,
     transaction_lifecycle: checkpoint?.transaction_lifecycle,
+    live_transaction: liveTransaction,
     checkpoint_status: checkpoint?.status,
   });
   const eligibility = checkpoint && !normalizeCatchUpCheckpoint(checkpoint)
@@ -575,7 +576,7 @@ export function projectCatchUpRecoveryDiagnostics({
 } = {}) {
   const checkpoint = metadata.catch_up_checkpoint;
   const recovery = reconcileCatchUpRecoverySummary(summarizeCatchUpCheckpoint(checkpoint), providerSummary);
-  const { authority, eligibility } = evaluateCatchUpResumePreflight(checkpoint, metadata, evaluateShortTerm);
+  const { authority, eligibility } = evaluateCatchUpResumePreflight(checkpoint, metadata, evaluateShortTerm, transactionState);
   const unlocked = transactionState == null;
   const resumable = unlocked && eligibility.eligible;
   const blocked = recovery.available && !eligibility.eligible

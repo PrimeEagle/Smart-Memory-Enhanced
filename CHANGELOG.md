@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.126] - 2026-12-29
+
+- Memorize Chat stages redundant reply receipts and pre-write owner heartbeats when the matching reply or persistence plan is already durable. Progress-only callbacks avoid copying the entire metadata journal.
+- Diagnostics now include `memorize_timing.checkpoint_callbacks` with saved and staged counts by callback.
+- Live exports report the active attempt separately from the previous exit. The controller, page, run and transaction must match before a saved heartbeat counts as live.
+- Added integration coverage for live exports, stale ownership after reload, failed pre-dispatch saves and local write recovery without repeated provider calls.
+
 ## [0.9.125] - 2026-12-28
 
 - Memorize Chat now offers **Review Missing Owners** when a Long-Term batch reaches its request limit with missing owner coverage and no rejected or disputed records.

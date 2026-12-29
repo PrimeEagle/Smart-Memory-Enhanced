@@ -306,8 +306,8 @@ import {
 } from './shortterm-recovery-utils.js';
 
 const SME_BUILD_IDENTITY = Object.freeze({
-  extension_version: '0.9.125',
-  build_fingerprint: 'sme-v0.9.125-exhausted-owner-review-r1',
+  extension_version: '0.9.126',
+  build_fingerprint: 'sme-v0.9.126-checkpoint-live-diagnostics-r1',
   recovery_schema_version: SHORTTERM_RECOVERY_SCHEMA_VERSION,
   loaded_module_schema_versions: Object.freeze({
     shortterm_recovery: SHORTTERM_RECOVERY_SCHEMA_VERSION,
@@ -2933,7 +2933,8 @@ export function bindSettingsUI(ctrl) {
       liveLogicalRun,
       liveLedger,
     );
-    if (completedRun && completedRun.diagnostics_detail !== 'compact') {
+    if (completedRun && completedRun.diagnostics_detail !== 'compact'
+      && recovery.authoritative_recovery?.state !== 'actively_running') {
       // Keep live, incremental health alongside an existing historical report.
       // This clone makes the export path strictly read-only.
       return selectDiagnosticsProjection({ completedRun, current: {
@@ -2961,7 +2962,8 @@ export function bindSettingsUI(ctrl) {
     // rather than requiring a new Memorize Chat just to enable export.
     const freshStartAudit = metadata.fresh_start_postcondition_audit ?? null;
     const manualIdempotence = metadata.developer_idempotence_check ?? null;
-    return selectDiagnosticsProjection({ createdAt: Date.now(), current: {
+    return selectDiagnosticsProjection({ completedRun: recovery.authoritative_recovery?.state === 'actively_running'
+      ? completedRun : null, createdAt: Date.now(), current: {
       memorize_timing: timing,
       build_identity: SME_BUILD_IDENTITY,
       fresh_start_postcondition_audit: freshStartAudit,
@@ -6063,7 +6065,16 @@ export function bindSettingsUI(ctrl) {
         const completedOverflowChildren = getCompletedRecoveryChildKeys(
           checkpoint.run_manifest.obligation_ledger);
         const runLeasedPersistence = async (callbackType, mutation, detail = {}) => {
-          const moduleMetadataBefore = timeLocal(() => cloneSerializableDomain(
+          // These hooks replace only the heartbeat or immutable ledger. Keep
+          // their previous references rather than copying the whole journal.
+          const progressOnly = callbackType === 'provider_await_point' || callbackType === 'memorize_action_receipt';
+          const previousProgress = progressOnly ? {
+            heartbeat: checkpoint.controller_heartbeat, updated: checkpoint.updated_at,
+            ledger: checkpoint.run_manifest.obligation_ledger,
+            kernelRevision: checkpoint.run_manifest.execution_kernel_revision,
+            transaction: { ...checkpoint.transaction_lifecycle },
+          } : null;
+          const moduleMetadataBefore = progressOnly ? null : timeLocal(() => cloneSerializableDomain(
             catchUpContext.chatMetadata?.[META_KEY] ?? {}, {
               path: '$.leased_persistence.before',
               stage: 'leased_persistence_precondition',
@@ -6092,6 +6103,14 @@ export function bindSettingsUI(ctrl) {
             }, detail.progress_phase);
           } catch (error) {
             if (chunkTransaction.checkpoint_failure) throw chunkTransaction.checkpoint_failure;
+            if (previousProgress) {
+              checkpoint.controller_heartbeat = previousProgress.heartbeat;
+              checkpoint.updated_at = previousProgress.updated;
+              checkpoint.run_manifest.obligation_ledger = previousProgress.ledger;
+              checkpoint.run_manifest.execution_kernel_revision = previousProgress.kernelRevision;
+              checkpoint.transaction_lifecycle = previousProgress.transaction;
+              throw error;
+            }
             // The storage transaction may already have restored its last
             // durable snapshot. Reapply the exact pre-mutation aggregate so
             // an exception before checkpoint publication cannot leak a
@@ -6279,6 +6298,7 @@ export function bindSettingsUI(ctrl) {
             updateMemorizeControllerHeartbeat(checkpoint, controllerRuntime, heartbeatPatch);
             checkpoint.updated_at = Date.now();
           }, { provider_attempt_id: heartbeatPatch.active_provider_attempt_id,
+            obligation_id: heartbeatPatch.child_obligation_id ?? heartbeatPatch.root_obligation_id,
             progress_phase: heartbeatPatch.await_point });
         };
         const applyAuthoritativeLifecycleEvent = async (event) => {

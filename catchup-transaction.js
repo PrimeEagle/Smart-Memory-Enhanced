@@ -105,7 +105,20 @@ export function inspectCatchUpTransactionLease(transaction, lease) {
 // These receipts describe intent, not an external effect. Registration and
 // transmission remain separate durable fences, and response retention, plans,
 // owner writes and terminal receipts always flush immediately.
-function isPreparationProgress(lease, phase) {
+function isPreparationProgress(transaction, lease, phase) {
+  const responseReceipt = lease.callback_type === 'memorize_action_receipt' && phase === 'provider_response_received';
+  const ownerHeartbeat = lease.callback_type === 'provider_await_point' && phase === 'local_owner_persistence';
+  if (responseReceipt || ownerHeartbeat) {
+    const saved = transaction.metadataBefore;
+    const entry = saved.provider_completion_journal?.entries?.[lease.provider_attempt_id];
+    const ledger = saved.catch_up_checkpoint?.run_manifest?.obligation_ledger ?? saved.ledger;
+    const leaf = ledger?.obligations?.[lease.obligation_id];
+    return entry?.logical_run_id === lease.logical_run_id && entry?.child_obligation_id === lease.obligation_id
+      && entry?.attempt_id === lease.provider_attempt_id && typeof entry?.response_text === 'string'
+      && leaf?.current_state === 'provider_response_received'
+      && leaf.provider_attempt_lineage?.at(-1) === lease.provider_attempt_id
+      && (!ownerHeartbeat || entry.prepared_effect_plans?.length > 0);
+  }
   return (lease.callback_type === 'memorize_action_receipt'
     && ['action_selected', 'action_started', 'provider_attempt_registered', 'provider_request_started'].includes(phase))
     || (lease.callback_type === 'provider_await_point' && phase === 'provider_request');
@@ -118,7 +131,13 @@ export async function mutateAndCheckpointCatchUpTransaction(transaction, lease, 
   const after = inspectCatchUpTransactionLease(transaction, lease);
   if (!after.allowed) return { ...after, mutation_completed_in_memory: true };
   transaction.revision++;
-  const staged = isPreparationProgress(lease, phase);
+  const staged = isPreparationProgress(transaction, lease, phase);
+  if (transaction.timing) {
+    const key = lease.callback_type;
+    const counts = transaction.timing.checkpoints ??= {};
+    const stat = counts[key] ??= { staged: 0, saved: 0 };
+    stat[staged ? 'staged' : 'saved']++;
+  }
   if (staged) {
     transaction.metadataDirty = true;
     if (transaction.timing) transaction.timing.staged++;

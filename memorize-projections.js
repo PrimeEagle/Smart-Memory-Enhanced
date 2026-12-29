@@ -229,6 +229,19 @@ export function publishMemorizeDiagnostics(execution, { current = {}, createdAt 
 
 export function selectDiagnosticsProjection(input = {}) {
   const { completedRun = null, current = {}, createdAt = Date.now() } = input;
+  // A previous attempt is historical evidence, not the base of a live report.
+  if (current.catch_up_recovery?.authoritative_recovery?.state === 'actively_running') {
+    const report = createCompactFailureDiagnostics(current, createdAt);
+    const prior = completedRun?.controller_exit ?? completedRun?.authoritative_obligation_ledger?.last_controller_exit;
+    return cloneProjectionValue({ ...report, diagnostic_type: 'active_catchup_progress',
+      status: 'in_progress', operational_status: 'in_progress', severity: 'info',
+      root_error: null, controller_state: { ...report.controller_state, exit_classification: null },
+      authoritative_recovery: current.catch_up_recovery.authoritative_recovery,
+      logical_run: current.catch_up_recovery.logical_run,
+      ...(prior ? { previous_attempt: { reason_code: prior.reason_code ?? null,
+        classification: prior.classification ?? null } } : {}),
+    });
+  }
   if (completedRun) return publishMemorizeDiagnostics(completedRun, { current, createdAt });
   if (!current.fresh_start_postcondition_audit && !current.manual_idempotence
     && !current.live_memory_health && !current.catch_up_recovery?.available) return null;
