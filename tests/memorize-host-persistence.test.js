@@ -13,7 +13,8 @@ import { deriveShortTermMissingPlanResumeEligibility } from '../shortterm-recove
 import { deriveRunStatus } from '../run-status-utils.js';
 import { retainResponseBeforeReceipt } from '../memorize-tier-pipeline.js';
 import { acknowledgeProviderCompletionLedger, recordProviderCompletion, exportProviderCompletionJournal, inspectProviderCompletionConsistency } from '../provider-completion-journal.js';
-import { beginProviderAttempt, markProviderAttemptDispatched, settleOrphanedProviderAttempts, settleProviderTransportFailure } from '../provider-attempt-audit.js';
+import { beginProviderAttempt, markProviderAttemptDispatched, settleOrphanedProviderAttempts,
+  settleProviderTransportFailure, reconcileProviderRecoveryWindowsFromLedger } from '../provider-attempt-audit.js';
 import { prepareMemorizeStartupRecovery, recoverMemorizeStartup, withMemorizeChatOwnership } from '../memorize-startup-recovery.js';
 import { aggregateMemorizeObligationParents, applyMemorizeLifecycleEvent, createMemorizeObligationLedger,
   projectMemorizeObligationLedger, recordMemorizeControllerExit,
@@ -23,7 +24,9 @@ import { rebuildMemorizeManifestProjection, selectMemorizeSourceTierWork,
 import { createMemorizeExecutionContext } from '../memorize-execution-context.js';
 import { createRuntimeEffectExecutor } from '../runtime-effect-executor.js';
 import { createLongtermOwnerEffectExecutor, createLongtermOwnerPersistencePlan } from '../longterm-owner-persistence.js';
-import { createMemorizeExecutionAggregate, recordMemorizeActionReceipt } from '../memorize-execution-kernel.js';
+import { applyOwnerReview, createMemorizeExecutionAggregate, recordMemorizeActionReceipt,
+  validateMemorizeExecutionAggregate } from '../memorize-execution-kernel.js';
+import { prepareOwnerReview, REVIEW_EXHAUSTED_OWNERS } from '../exhausted-owner-review.js';
 import { getMemorizeTiming } from '../memorize-timing.js';
 import { confirmUncertainSupersessions } from '../longterm-verification.js';
 import { prepareMemorizeUnitOfWork, markMemorizeRecordsApplied, commitMemorizeUnitOfWork } from '../memorize-unit-of-work.js';
@@ -1528,6 +1531,7 @@ for (const mode of ['no-update', 'coalesced-progress', 'coalesced-dispatch-failu
   'internal-session-retry-invalid-json-citations', 'journal-reconciliation',
   'journal-reconciliation-verifier-duplicate',
   'malformed-longterm-repartition', 'owner-coverage-resume', 'owner-no-update-resume', 'owner-budget-resume',
+  'owner-exhausted-review', 'owner-local-review',
   'owner-invalid-citation-resume', 'owner-outside-citation-resume', 'owner-graceful-checkpoint', 'owner-reboot-recovery',
   'response-save-failure', 'response-saved-interruption', 'response-shape-replay',
   'response-shape-citations', 'response-shape-citations-partial', 'response-citations-partial',
@@ -1724,6 +1728,9 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
     context.chat = messages;
     if (mode.startsWith('owner-')) {
       const exhaustion = mode === 'owner-budget-resume';
+      const localReview = mode === 'owner-local-review';
+      const reviewMode = localReview || mode === 'owner-exhausted-review';
+      if (localReview) for (const message of messages) message.mes = 'Okay.';
       const recoveredNoUpdate = mode === 'owner-no-update-resume';
       const dispute = mode === 'owner-dispute-resume';
       const invalidCitation = mode === 'owner-invalid-citation-resume';
@@ -1732,13 +1739,18 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
       const rebootRecovery = mode === 'owner-reboot-recovery';
       let stopRequested = false;
       globalThis.smeTestProviderCapabilities = { native_json_schema: true };
-      const requiredOwners = ['A', 'B', 'C'];
+      const requiredOwners = reviewMode ? ['A', 'B', 'C', 'D', 'E', 'F'] : ['A', 'B', 'C'];
       const range = { start: 0, end: 19 };
       const firstReply = { records: [
         { owner: 'A', type: 'fact', content: 'A keeps a blue bicycle.', source_indices: [1] },
         { owner: 'B', type: 'fact', content: 'B keeps keys by the door.',
           source_indices: invalidCitation ? [null, 3] : outsideCitation ? [3, 20] : [] },
       ], no_update_owners: ['C'] };
+      if (reviewMode) {
+        firstReply.records.pop();
+        firstReply.records.push({ owner: 'C', type: 'fact', content: 'C walks to the store.', source_indices: [2] });
+        firstReply.no_update_owners = [];
+      }
       if (dispute) {
         firstReply.records[1].source_indices = [3];
         firstReply.records.push({ ...firstReply.records[1], owner: 'C', source_indices: [3, 4] });
@@ -1791,6 +1803,12 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
             stopRequested = gracefulCheckpoint;
             return JSON.stringify(firstReply);
           }
+          if (reviewMode) {
+            assert.deepEqual(owners, requestedScopes.length === 2 ? ['B', 'D', 'E', 'F'] : ['E', 'F']);
+            return JSON.stringify({ records: (requestedScopes.length === 2 ? ['B', 'D'] : ['E'])
+              .map((owner) => ({ owner, type: 'fact', content: `${owner} keeps keys by the door.`, source_indices: [3] })),
+              no_update_owners: [] });
+          }
           assert.deepEqual(owners, dispute ? ['B', 'C'] : ['B']);
           if (dispute) {
             assert.match(prompt, /OWNERSHIP REVIEW:.*"owners":\["B","C"\],"source_index":3/);
@@ -1822,12 +1840,12 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
         first = await runOwners({ owners: requiredOwners, action: 'dispatch_provider_request' });
       }
       assert.equal(first.kind, 'partial_recoverable');
-      assert.deepEqual(writeOwners, ['A']);
+      assert.deepEqual(writeOwners, reviewMode ? ['A', 'C'] : ['A']);
       const work = () => selectMemorizeSourceTierWork(metadata.ledger, range, ['longterm']).longterm.obligation;
       const firstLeaf = saved.ledger.obligations[work().obligation_id];
-      assert.equal(firstLeaf.lifecycle.unresolved_fragment_ids.length, dispute ? 2 : 1);
+      assert.equal(firstLeaf.lifecycle.unresolved_fragment_ids.length, reviewMode ? 0 : dispute ? 2 : 1);
       const firstFragment = firstLeaf.lifecycle.unresolved_fragment_ids[0];
-      assert.ok(firstFragment.endsWith(dispute ? ':cross_owner_duplicate_assignment'
+      if (!reviewMode) assert.ok(firstFragment.endsWith(dispute ? ':cross_owner_duplicate_assignment'
         : invalidCitation ? ':invalid_source_provenance'
         : outsideCitation ? ':source_provenance_outside_window' : ':missing_source_provenance'));
       reload();
@@ -1865,6 +1883,62 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
         reload();
       }
       const second = await resume();
+      if (reviewMode) {
+        assert.equal(second.kind, 'partial_recoverable');
+        assert.equal((await resume()).kind, 'partial_recoverable');
+        reload();
+        const leafId = firstLeaf.obligation_id;
+        const leaf = metadata.ledger.obligations[leafId];
+        assert.equal(applyMemorizeLifecycleEvent(metadata.ledger, leaf, {
+          type: 'recovery_paused', reason_code: 'logical_obligation_attempt_budget_exhausted',
+          next_action: 'recover_missing_owner_coverage',
+        }).applied, true);
+        const checkpoint = metadata.catch_up_checkpoint = { ...checkpointFor(metadata),
+          run_id: logical_run_id, status: 'blocked_reconciliation_required' };
+        const { authority, eligibility } = evaluateCatchUpResumePreflight(checkpoint, metadata);
+        assert.equal(eligibility.next_eligible_action, REVIEW_EXHAUSTED_OWNERS);
+        assert.equal(authority.provider_call_permitted, false);
+        assert.deepEqual(authority.review_owners, ['F']);
+        const panel = selectRecoveryPresentation({ checkpoint, recovery: { authoritative_recovery: authority },
+          resumeEligibility: eligibility });
+        assert.equal(panel.disabled, false);
+        assert.equal(panel.auto_resume_eligible, false);
+        assert.match(panel.status_text, /F, messages 1–20/);
+        assert.equal(selectAutomaticMemorizeContinuation({ metadata, runId: logical_run_id }), null);
+        const review = prepareOwnerReview(metadata.ledger, leafId, messages);
+        assert.equal(review.decisions[0].needs_confirmation, !localReview);
+        if (!localReview) {
+          assert.equal(applyOwnerReview(metadata.ledger, review, messages).status, 'rejected');
+          assert.equal(applyOwnerReview(metadata.ledger, review, messages, ['B']).status, 'rejected');
+        }
+        const changed = messages.map((message, i) => i ? message : { ...message, mes: 'changed' });
+        assert.equal(applyOwnerReview(metadata.ledger, review, changed, ['F']).status, 'rejected');
+        const prior = structuredClone(metadata.ledger.obligations[leafId]);
+        await persist(() => {
+          const result = applyOwnerReview(metadata.ledger, review, messages, localReview ? [] : ['F']);
+          assert.equal(result.status, 'applied');
+          metadata.ledger = checkpoint.run_manifest.obligation_ledger = result.aggregate;
+          metadata.live_memory_health.provider_attempt_audit.obligations[leafId].terminal_outcome = 'operational_pause';
+          reconcileProviderRecoveryWindowsFromLedger(metadata, result.aggregate);
+        }, 'local_owner_review');
+        reload();
+        const completed = metadata.ledger.obligations[leafId];
+        assert.equal(completed.checkpoint_eligible, true);
+        assert.deepEqual(completed.lifecycle, prior.lifecycle);
+        assert.deepEqual(completed.budget_state, prior.budget_state);
+        assert.equal(completed.metrics.owner_review.decisions[0].method, localReview ? 'local_applicability' : 'operator_confirmed');
+        assert.equal(metadata.live_memory_health.provider_attempt_audit.obligations[leafId].terminal_outcome, 'completed');
+        assert.equal(metadata.ledger.execution_kernel.recovery_capsules[leafId], undefined);
+        assert.equal(validateMemorizeExecutionAggregate(metadata.ledger).valid, true);
+        assert.equal(work().safely_committed, true);
+        assert.equal(requestedScopes.length, 3);
+        assert.deepEqual(writeOwners, ['A', 'C', 'B', 'D', 'E']);
+        assert.equal(applyOwnerReview(metadata.ledger, review, messages, ['F']).status, 'rejected');
+        stageMemorizeSourceCheckpoint(metadata.catch_up_checkpoint,
+          { source_message_count: 20, chunk_size: 20, enabled_tiers: ['longterm'] });
+        assert.equal(metadata.catch_up_checkpoint.next_source_offset, 20);
+        return;
+      }
       if (exhaustion) {
         assert.equal(second.kind, 'partial_recoverable');
         assert.equal((await resume()).kind, 'partial_recoverable');

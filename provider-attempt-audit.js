@@ -1318,11 +1318,13 @@ export function reconcileProviderRecoveryWindowsFromLedger(metadata, ledgerValue
       retired.push({ obligation_id: obligationId, source_fingerprint: sourceFingerprint });
       mutations++;
     }
-    if (['recovery_in_progress', 'partial_output_pending', 'pending_recovery',
+    const reviewedPause = obligation.terminal_outcome === 'operational_pause'
+      && canonical.metrics?.owner_review?.coverage?.complete === true;
+    if (reviewedPause || ['recovery_in_progress', 'partial_output_pending', 'pending_recovery',
       'provider_response_malformed'].includes(obligation.terminal_outcome)) {
       obligation.terminal_outcome = canonical.current_state === 'explicit_no_update'
         ? 'completed_no_candidates' : 'completed';
-      obligation.final_disposition = 'canonical_commit_reconciled';
+      obligation.final_disposition = reviewedPause ? 'local_owner_review_committed' : 'canonical_commit_reconciled';
       obligation.recovery_blocked = false;
       obligation.recovery_intent = null;
       obligation.recovery_stage = null;

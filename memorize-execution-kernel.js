@@ -14,6 +14,7 @@ import { preparePersistenceCommand, providerCompletionIdentity }
   from './persistence-command.js';
 import { hasVerifiedMultiOwnerCoverage } from './multi-owner-coverage.js';
 import { selectExhaustedSessionPartition } from './malformed-repartition-policy.js';
+import { REVIEW_EXHAUSTED_OWNERS, selectExhaustedOwnerReview, resolveOwnerReview } from './exhausted-owner-review.js';
 import { assertSerializableDomain, cloneSerializableDomain } from './serializable-domain.js';
 
 export const MEMORIZE_EXECUTION_KERNEL_VERSION = 3;
@@ -473,6 +474,41 @@ export function validateMemorizeExecutionAggregate(aggregateValue) {
     kernel_revision: kernel.revision, projection });
 }
 
+export function selectLocalRecoveryAction(ledger, pending) {
+  return selectExhaustedSessionPartition(ledger, pending) ?? selectExhaustedOwnerReview(ledger, pending);
+}
+
+/** Local review is a separate command, never a synthetic provider completion. */
+export function applyOwnerReview(aggregateValue, review, messages, approvedOwners = [], now = Date.now()) {
+  const coverage = resolveOwnerReview(aggregateValue, review, messages, approvedOwners);
+  if (!coverage) return { status: 'rejected', aggregate: aggregateValue,
+    reason_code: 'owner_review_not_verified' };
+  const aggregate = clone(aggregateValue);
+  const kernel = ensureKernelState(aggregate, now);
+  const leaf = aggregate.obligations[review.leaf_id];
+  const commandId = `owner-review:${leaf.obligation_id}:${leaf.revision}`;
+  if (leaf.current_state === 'operationally_paused') {
+    applyRequiredEvent(aggregate, leaf, { type: 'recovery_required', at: now,
+      event_id: `${commandId}:review`, reason_code: 'local_owner_review_verified',
+      next_action: REVIEW_EXHAUSTED_OWNERS }, 'pending_recovery');
+  }
+  const state = leaf.lifecycle.durably_persisted_record_ids.length ? 'durably_committed' : 'explicit_no_update';
+  applyRequiredEvent(aggregate, leaf, { type: 'leaf_coverage_completed', at: now,
+    event_id: commandId, verified_coverage: true, explicit_no_update: state === 'explicit_no_update',
+    downstream_validation_result: 'verified_owner_coverage',
+    metrics: { owner_review: { coverage, decisions: review.decisions.map((item) => ({
+      ...item, method: item.needs_confirmation ? 'operator_confirmed' : 'local_applicability',
+    })) } } }, state);
+  delete kernel.recovery_capsules[leaf.obligation_id];
+  const receipt = { command_id: commandId, obligation_leaf_id: leaf.obligation_id,
+    resulting_state: state, checkpoint_eligible: true, applied_at: now };
+  semanticEvent(kernel, commandId, 'local_owner_review_committed', receipt);
+  kernel.revision++;
+  kernel.updated_at = now;
+  kernel.applied_commands[commandId] = receipt;
+  return { status: 'applied', aggregate, receipt };
+}
+
 export function projectMemorizeKernelStatus(aggregateValue, input = {}) {
   const aggregate = ensureMemorizeExecutionAggregate(clone(aggregateValue));
   const kernel = ensureKernelState(aggregate);
@@ -481,7 +517,7 @@ export function projectMemorizeKernelStatus(aggregateValue, input = {}) {
   const capsule = pending ? kernel.recovery_capsules[pending.obligation_id] ?? null : null;
   const capsuleAssessment = selectMemorizeRecoveryAction(pending?.next_eligible_action, capsule);
   const durableBlocker = projection.pending_obligations.find((item) => item.current_state === 'blocked');
-  const localPartition = selectExhaustedSessionPartition(aggregate, pending);
+  const localPartition = selectLocalRecoveryAction(aggregate, pending);
   const rawNextAction = durableBlocker?.next_eligible_action
     ?? localPartition ?? capsuleAssessment?.next_action ?? pending?.next_eligible_action ?? null;
   const nextAction = canonicalizeMemorizeKernelAction(rawNextAction);

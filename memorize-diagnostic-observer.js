@@ -44,6 +44,9 @@ export function projectMemorizeKernelDiagnostics(aggregateValue, input = {}) {
     provider_attempt_ids: obligation.provider_attempt_lineage ?? [],
     durable_record_count: obligation.lifecycle?.durably_persisted_record_ids?.length ?? 0,
     unresolved_fragment_count: obligation.lifecycle?.unresolved_fragment_ids?.length ?? 0,
+    ...(obligation.metrics?.owner_review ? { owner_review: cloneSerializableDomain(obligation.metrics.owner_review, {
+      path: '$.obligation.owner_review', stage: 'diagnostic_projection',
+    }) } : {}),
   }));
   const capsules = Object.values(kernel.recovery_capsules ?? {}).map((capsule) => ({
     obligation_leaf_id: capsule.obligation_leaf_id,

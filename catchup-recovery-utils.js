@@ -1,9 +1,8 @@
 import { projectMemorizeObligationLedger } from './memorize-obligation-ledger.js';
-import { ensureMemorizeExecutionAggregate } from './memorize-execution-kernel.js';
+import { ensureMemorizeExecutionAggregate, selectLocalRecoveryAction } from './memorize-execution-kernel.js';
 import { cloneSerializableDomain } from './serializable-domain.js';
 import { createUnresolvedObligationSummary } from './memorize-domain-dtos.js';
 import { deriveMemorizeRecoveryAuthority, selectMemorizeResumePreflight } from './memorize-recovery-authority.js';
-import { selectExhaustedSessionPartition } from './malformed-repartition-policy.js';
 import { isActiveMemorizeCheckpoint } from './memorize-controller-heartbeat.js';
 
 export const CATCH_UP_RUN_MANIFEST_SCHEMA_VERSION = 3;
@@ -15,7 +14,7 @@ export function normalizeCatchUpCheckpoint(checkpoint) {
     && !['awaiting_manual_resume', 'blocked_recovery_change_required'].includes(checkpoint.status)) {
     const ledger = checkpoint.run_manifest?.obligation_ledger;
     if (checkpoint.status !== 'blocked_reconciliation_required'
-      || !selectExhaustedSessionPartition(ledger, projectMemorizeObligationLedger(ledger).next_eligible_obligation)) return null;
+      || !selectLocalRecoveryAction(ledger, projectMemorizeObligationLedger(ledger).next_eligible_obligation)) return null;
   }
   const total = Number(checkpoint.run_manifest?.source_window?.message_count);
   const offset = Number(checkpoint.next_source_offset);

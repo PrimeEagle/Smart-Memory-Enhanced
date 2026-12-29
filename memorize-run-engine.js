@@ -1,6 +1,7 @@
 import { completedMemorizeOutcome, isMemorizeOutcome, memorizeOutcomeFromException } from './memorize-outcome.js';
 import { evaluateCatchUpResumePreflight } from './catchup-recovery-utils.js';
 import { isOperatorMemorizeStop } from './memorize-stop-control.js';
+import { REVIEW_EXHAUSTED_OWNERS } from './exhausted-owner-review.js';
 
 /** One execution boundary shared by initial and resumed Memorize Chat runs. */
 export function createMemorizeRunEngine({ withOwnership = (operation) => operation(), onOwnershipBusy,
@@ -73,7 +74,8 @@ export function selectAutomaticMemorizeContinuation({ metadata, runId, busy = fa
   if (busy || !runId || checkpoint?.run_id !== runId || reason === 'manual_cancel'
     || isOperatorMemorizeStop(reason)) return null;
   const { authority, eligibility } = evaluateCatchUpResumePreflight(checkpoint, metadata, evaluateShortTerm);
-  if (!eligibility.eligible || !eligibility.next_eligible_action) return null;
+  if (!eligibility.eligible || !eligibility.next_eligible_action
+    || eligibility.next_eligible_action === REVIEW_EXHAUSTED_OWNERS) return null;
   return {
     run_id: runId, next_action: eligibility.next_eligible_action,
     continuation_key: memorizeContinuationKey({ checkpoint, authority, eligibility, summaryEnd: metadata.summaryEnd }),

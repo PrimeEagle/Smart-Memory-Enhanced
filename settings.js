@@ -35,7 +35,7 @@ import {
   getMaxContextSize,
   stopGeneration,
 } from '../../../../script.js';
-import { callGenericPopup, POPUP_TYPE } from '../../../../scripts/popup.js';
+import { callGenericPopup, POPUP_TYPE, POPUP_RESULT } from '../../../../scripts/popup.js';
 import { power_user } from '../../../../scripts/power-user.js';
 import { user_avatar } from '../../../../scripts/personas.js';
 import { getContext, extension_settings } from '../../../extensions.js';
@@ -149,8 +149,9 @@ import { runSessionActionController } from './session-action-controller.js';
 import { executeSessionTier } from './session-tier-runtime.js';
 import { createMemorizeExecutionContext } from './memorize-execution-context.js';
 import { applyProviderCompletion as applyAtomicProviderCompletion,
-  ensureMemorizeExecutionAggregate, recordMemorizeActionReceipt }
+  ensureMemorizeExecutionAggregate, recordMemorizeActionReceipt, applyOwnerReview }
   from './memorize-execution-kernel.js';
+import { prepareOwnerReview, REVIEW_EXHAUSTED_OWNERS } from './exhausted-owner-review.js';
 import { createMemorizeProviderProfile, recordMemorizeProviderOutcome }
   from './memorize-provider-policy.js';
 import { commitMemorizeUnitOfWork, markMemorizeRecordsApplied,
@@ -305,8 +306,8 @@ import {
 } from './shortterm-recovery-utils.js';
 
 const SME_BUILD_IDENTITY = Object.freeze({
-  extension_version: '0.9.124',
-  build_fingerprint: 'sme-v0.9.124-long-wait-diagnostics-r1',
+  extension_version: '0.9.125',
+  build_fingerprint: 'sme-v0.9.125-exhausted-owner-review-r1',
   recovery_schema_version: SHORTTERM_RECOVERY_SCHEMA_VERSION,
   loaded_module_schema_versions: Object.freeze({
     shortterm_recovery: SHORTTERM_RECOVERY_SCHEMA_VERSION,
@@ -5033,8 +5034,9 @@ export function bindSettingsUI(ctrl) {
       refreshCatchUpRecoveryUI();
       return;
     }
-    const resumeEligibility = resumableCheckpoint
-      ? evaluateResumePreflight(resumableCheckpoint, catchUpContext).eligibility : null;
+    const resumePreflight = resumableCheckpoint
+      ? evaluateResumePreflight(resumableCheckpoint, catchUpContext) : null;
+    const resumeEligibility = resumePreflight?.eligibility;
     if (resumeRequested && resumeEligibility && !resumeEligibility.eligible) {
       setStatusMessage(`Resume blocked: ${formatDiagnosticIdentifier(resumeEligibility.reason, 'recovery change required')}.`);
       toastr.warning(`Resume was not started (${formatDiagnosticIdentifier(resumeEligibility.decision, 'blocked')}). ${formatDiagnosticIdentifier(resumeEligibility.reason, 'recovery change required')}.`, 'Smart Memory Enhanced', { timeOut: 9000 });
@@ -5055,6 +5057,35 @@ export function bindSettingsUI(ctrl) {
       });
     const catchUpCharacterNames = historicalParticipantScope.participant_names;
     const catchUpProfileCharacterNames = historicalParticipantScope.semantic_participant_names ?? catchUpCharacterNames;
+    let ownerReview = null;
+    const approvedOwners = [];
+    if (resumeEligibility?.next_eligible_action === REVIEW_EXHAUSTED_OWNERS) {
+      if (invocation.automatic) return;
+      const leaf = resumePreflight.authority.pending_obligation;
+      const { start, end } = leaf.source_range;
+      const messages = catchUpContext.chat.slice(start, end + 1)
+        .map((message, index) => ({ ...message, __sme_original_index: start + index }))
+        .filter((message) => message.mes && !message.is_system);
+      ownerReview = prepareOwnerReview(resumableCheckpoint.run_manifest.obligation_ledger,
+        leaf.obligation_id, messages);
+      if (!ownerReview) {
+        toastr.warning('The original messages or saved owner evidence changed. Nothing was committed.', 'Smart Memory Enhanced');
+        return;
+      }
+      for (const item of ownerReview.decisions.filter((decision) => decision.needs_confirmation)) {
+        const evidence = document.createElement('pre');
+        evidence.style.whiteSpace = 'pre-wrap';
+        evidence.textContent = messages.map((message) =>
+          `${message.__sme_original_index + 1}. ${message.name}: ${message.mes}`).join('\n\n');
+        const heading = document.createElement('p');
+        heading.textContent = `Review Long-Term coverage for ${item.owner} only. Confirm only if these messages contain no new memory for this character. Otherwise cancel to keep the checkpoint unchanged.`;
+        const answer = await callGenericPopup(heading.outerHTML + evidence.outerHTML, POPUP_TYPE.CONFIRM,
+          '', { okButton: 'Confirm no update and resume', cancelButton: 'Keep checkpoint',
+            defaultResult: POPUP_RESULT.CANCELLED, wide: true });
+        if (answer !== POPUP_RESULT.AFFIRMATIVE || pageRunScope() !== invocation.scope) return;
+        approvedOwners.push(item.owner);
+      }
+    }
 
     // Warn if memories already exist for any character in the list.
     const existingMemories = catchUpCharacterNames.some(
@@ -6437,7 +6468,26 @@ export function bindSettingsUI(ctrl) {
         const { obligation: priorSessionObligation, dispatch: replaySession } = tierWork.session;
         updateActivePageMarker(checkpoint, 'source_extraction', 'in_flight');
 
-        if (replayLongterm) {
+        if (ownerReview) {
+          if (!replayLongterm || ownerReview.leaf_id !== priorLongtermObligation?.obligation_id) {
+            throw Object.assign(new Error('The pending obligation changed during owner review.'), {
+              code: 'SME_OWNER_REVIEW_NOT_VERIFIED', sme_recovery_blocked: true,
+            });
+          }
+          const result = await runLeasedPersistence('local_owner_review', () => {
+            const applied = applyOwnerReview(checkpoint.run_manifest.obligation_ledger,
+              ownerReview, chunk, approvedOwners);
+            if (applied.status !== 'applied') throw Object.assign(new Error('Owner evidence changed before commit.'), {
+              code: 'SME_OWNER_REVIEW_NOT_VERIFIED', sme_recovery_blocked: true,
+            });
+            checkpoint.run_manifest.obligation_ledger = applied.aggregate;
+            checkpoint.run_manifest.execution_kernel_revision = applied.aggregate.execution_kernel.revision;
+            reconcileProviderRecoveryWindowsFromLedger(catchUpContext.chatMetadata[META_KEY], applied.aggregate);
+            checkpoint.updated_at = Date.now();
+          }, { obligation_id: ownerReview.leaf_id });
+          if (!result.allowed) throw new Error('Owner review lease expired.');
+          ownerReview = null;
+        } else if (replayLongterm) {
           let activeOwnerCoverage = priorLongtermCapsule?.owner_coverage ?? null;
           const storedLongtermAction = priorLongtermObligation?.next_eligible_action;
           const initialLongtermAction = selectMemorizeRecoveryAction(storedLongtermAction, priorLongtermCapsule)

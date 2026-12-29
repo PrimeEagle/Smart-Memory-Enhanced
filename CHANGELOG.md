@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.125] - 2026-12-28
+
+- Memorize Chat now offers **Review Missing Owners** when a Long-Term batch reaches its request limit with missing owner coverage and no rejected or disputed records.
+- The review checks the original messages locally. If the evidence is ambiguous, it asks for explicit confirmation of no new memory for the affected character. Canceling preserves the checkpoint.
+- The review preserves verified writes and the original request limit. It does not send an additional provider request for that batch or create a missing memory.
+- Added integration tests for local and operator-confirmed decisions, changed source rejection, saved coverage, and recovery after reload.
+
 ## [0.9.124] - 2026-12-28
 
 - Memorize Chat diagnostics now retain the last 16 provider waits that exceeded their scheduled duration by more than five seconds, independently of the ordinary timing history.

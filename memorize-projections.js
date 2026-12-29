@@ -7,6 +7,7 @@ import { assertSerializableDomain } from './serializable-domain.js';
 import { isOperatorMemorizeStop } from './memorize-stop-control.js';
 import { isActiveMemorizeCheckpoint } from './memorize-controller-heartbeat.js';
 import { providerRequiresIntervention } from './provider-dispatch-boundary.js';
+import { REVIEW_EXHAUSTED_OWNERS } from './exhausted-owner-review.js';
 
 const cloneProjectionValue = (value) => {
   if (Array.isArray(value)) return value.map((item) => cloneProjectionValue(item));
@@ -121,6 +122,14 @@ export function selectRecoveryPresentation(input = {}) {
       title: 'The remaining obligations exhausted every available recovery strategy. Safe progress is preserved.',
       status_text: `Blocked — recovery change required. ${unresolved} unresolved extraction obligation${unresolved === 1 ? '' : 's'}${affected ? `: ${affected}` : ''}. Safe progress is preserved, but another identical Resume is not useful. Change the provider/model configuration or install an updated build.`,
       auto_resume_eligible: false });
+  }
+  if (!running && !transaction && resumeEligibility.eligible
+    && authority?.next_executable_action === REVIEW_EXHAUSTED_OWNERS) {
+    const range = authority.pending_obligation.source_range;
+    const owners = authority.review_owners.join(', ');
+    const message = `Long-Term needs a local review for ${owners}, messages ${range.start + 1}–${range.end + 1}. No further provider request will be made for this batch. Verified work is preserved. If the evidence is unclear, confirm only if there is no update.`;
+    return Object.freeze({ visible: true, disabled: false, label: 'Review Missing Owners',
+      title: message, status_text: message, auto_resume_eligible: false });
   }
   const total = Number(manifest.source_window?.message_count ?? recovery?.source_message_count) || 0;
   const committed = Math.min(Number(recovery?.safely_committed_offset ?? checkpoint.next_source_offset) || 0, total);

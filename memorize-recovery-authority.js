@@ -8,6 +8,7 @@ import { projectMemorizeKernelStatus } from './memorize-execution-kernel.js';
 import { hasSessionActionHandler } from './session-action-controller.js';
 import { assessMemorizeProviderDispatch, countMemorizeLeafTransmissions } from './memorize-provider-policy.js';
 import { REPARTITION_SESSION_WINDOW } from './malformed-repartition-policy.js';
+import { REVIEW_EXHAUSTED_OWNERS } from './exhausted-owner-review.js';
 import { isActiveMemorizeCheckpoint } from './memorize-controller-heartbeat.js';
 
 /** Only unfinished, plan-driven Short-Term work needs the specialized preflight. */
@@ -179,9 +180,11 @@ export function deriveMemorizeRecoveryAuthority(input = {}) {
     schema_version: 1,
     state,
     pending_obligation: pending,
-    exact_recovery_stage: exactAction === REPARTITION_SESSION_WINDOW ? exactAction
+    exact_recovery_stage: [REPARTITION_SESSION_WINDOW, REVIEW_EXHAUSTED_OWNERS].includes(exactAction) ? exactAction
       : stageEligibility?.eligible_action ?? pending?.recovery_stage ?? null,
     next_executable_action: missingSessionHandler || providerBudgetExhausted ? null : exactAction,
+    ...(exactAction === REVIEW_EXHAUSTED_OWNERS ? { review_owners: [...ledger.execution_kernel
+      .recovery_capsules[pending.obligation_id].owner_coverage.owners_requiring_recovery] } : {}),
     resume_eligible: eligible,
     resume_blockers: blockers,
     provider_call_permitted: providerCallPermitted,
