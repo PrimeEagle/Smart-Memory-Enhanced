@@ -16,6 +16,8 @@ import { hasVerifiedMultiOwnerCoverage } from './multi-owner-coverage.js';
 import { selectExhaustedSessionPartition } from './malformed-repartition-policy.js';
 import { REVIEW_EXHAUSTED_OWNERS, selectExhaustedOwnerReview, resolveOwnerReview } from './exhausted-owner-review.js';
 import { assertSerializableDomain, cloneSerializableDomain } from './serializable-domain.js';
+import { assessMemorizeProviderDispatch, countMemorizeLeafTransmissions } from './memorize-provider-policy.js';
+import { hasLongtermChildRoute } from './longterm-recovery-tree.js';
 
 export const MEMORIZE_EXECUTION_KERNEL_VERSION = 3;
 export const MEMORIZE_ACTION_HANDLER_REVISION = 1;
@@ -476,6 +478,64 @@ export function validateMemorizeExecutionAggregate(aggregateValue) {
 
 export function selectLocalRecoveryAction(ledger, pending) {
   return selectExhaustedSessionPartition(ledger, pending) ?? selectExhaustedOwnerReview(ledger, pending);
+}
+
+// A probe is not a provider completion. Bind it to one denied transmission,
+// not to a model name or to every blocked obligation in the run.
+export function isProviderAccessDenial(leaf) {
+  return ['longterm', 'session'].includes(leaf?.tier) && leaf.current_state === 'blocked'
+    && leaf.next_eligible_action === 'stop_blocked' && !leaf.checkpoint_eligible
+    && ['provider_http_401', 'provider_http_403'].includes(leaf.exact_reason_code);
+}
+
+export function selectProviderAccessCheck(checkpoint, authority, audit) {
+  const manifest = checkpoint?.run_manifest;
+  const ledger = manifest?.obligation_ledger;
+  const leaf = authority?.pending_obligation;
+  if (authority?.state !== 'resume_blocked' || authority.resume_blockers.length !== 1
+    || !['blocked_reconciliation_required', 'blocked_recovery_change_required', 'awaiting_manual_resume'].includes(checkpoint?.status)
+    || !isProviderAccessDenial(leaf)
+    || authority.resume_blockers[0].reason_code !== leaf.exact_reason_code
+    || leaf.logical_run_id !== manifest.logical_run_id || checkpoint.run_id !== leaf.logical_run_id
+    || (leaf.parent_obligation_id && !hasLongtermChildRoute(ledger, leaf))
+    || Object.values(ledger.obligations).some(item => item.current_state === 'blocked'
+      && item.obligation_id !== leaf.obligation_id)) return null;
+  const attemptId = leaf.provider_attempt_lineage?.at(-1);
+  const attempt = audit?.recent_attempts?.find(item => item.attempt_id === attemptId);
+  if (!attemptId || !attempt?.transmission_started || attempt.terminal_outcome !== 'provider_failure'
+    || attempt.failure_classification !== leaf.exact_reason_code
+    || attempt.logical_run_id !== leaf.logical_run_id || attempt.child_obligation_id !== leaf.obligation_id
+    || attempt.source_fingerprint !== leaf.source_fingerprint
+    || !leaf.budget_state?.transmitted_attempt_ids?.includes(attemptId)) return null;
+  const count = countMemorizeLeafTransmissions(leaf, audit);
+  if (!assessMemorizeProviderDispatch(manifest.provider_profile ?? {}, { leaf_attempt_count: count }).allowed) return null;
+  return { run_id: leaf.logical_run_id, leaf_id: leaf.obligation_id, revision: leaf.revision,
+    attempt_id: attemptId, reason: leaf.exact_reason_code, transmissions: count,
+    source_fingerprint: leaf.source_fingerprint };
+}
+
+export function applyVerifiedProviderAccess(ledger, check, now = Date.now()) {
+  const aggregate = clone(ledger);
+  const kernel = ensureKernelState(aggregate, now);
+  const leaf = aggregate.obligations[check.leaf_id];
+  if (!leaf || leaf.logical_run_id !== check.run_id || leaf.revision !== check.revision
+    || !isProviderAccessDenial(leaf) || leaf.exact_reason_code !== check.reason
+    || leaf.source_fingerprint !== check.source_fingerprint
+    || leaf.provider_attempt_lineage?.at(-1) !== check.attempt_id) return null;
+  const commandId = `access-verified:${check.attempt_id}`;
+  const capsule = kernel.recovery_capsules[leaf.obligation_id];
+  const action = selectMemorizeRecoveryAction('dispatch_provider_request', capsule)?.next_action
+    ?? 'dispatch_provider_request';
+  if (!['dispatch_provider_request', 'recover_missing_owner_coverage'].includes(action)) return null;
+  applyRequiredEvent(aggregate, leaf, { type: 'recovery_required', at: now,
+    event_id: commandId, reason_code: 'provider_access_verified', next_action: action }, 'pending_recovery');
+  const receipt = { command_id: commandId, obligation_leaf_id: leaf.obligation_id,
+    denied_attempt_id: check.attempt_id, resulting_state: 'pending_recovery', applied_at: now };
+  semanticEvent(kernel, commandId, 'provider_access_verified', receipt);
+  kernel.revision++;
+  kernel.updated_at = now;
+  kernel.applied_commands[commandId] = receipt;
+  return aggregate;
 }
 
 /** Local review is a separate command, never a synthetic provider completion. */

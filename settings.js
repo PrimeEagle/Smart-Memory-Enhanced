@@ -64,7 +64,9 @@ import {
   retryTransientMemoryOperation,
   pauseCurrentMemoryGeneration,
   getRuntimeContextLimitDiagnostics,
+  probeMemoryProviderAccess,
 } from './generate.js';
+import { verifyProviderAccess } from './provider-access-recovery.js';
 import { summarizeExtractionCoverage } from './extraction-window-utils.js';
 import {
   createMemorizeStopControl, isOperatorMemorizeStop, selectMemorizeSourceChunk,
@@ -307,8 +309,8 @@ import {
 } from './shortterm-recovery-utils.js';
 
 const SME_BUILD_IDENTITY = Object.freeze({
-  extension_version: '0.9.127',
-  build_fingerprint: 'sme-v0.9.127-longterm-child-recovery-r1',
+  extension_version: '0.9.128',
+  build_fingerprint: 'sme-v0.9.128-provider-access-recovery-r1',
   recovery_schema_version: SHORTTERM_RECOVERY_SCHEMA_VERSION,
   loaded_module_schema_versions: Object.freeze({
     shortterm_recovery: SHORTTERM_RECOVERY_SCHEMA_VERSION,
@@ -2266,6 +2268,7 @@ export function bindSettingsUI(ctrl) {
   };
 
   let startupRepair = null;
+  let accessCheckRunning = false;
   const refreshCatchUpRecoveryUI = ({ autoResume = false, skipStartupRepair = false } = {}) => {
     const context = getContext();
     const metadata = context.chatMetadata?.[META_KEY];
@@ -2341,6 +2344,12 @@ export function bindSettingsUI(ctrl) {
       $resume.find('span').first().text(label);
       $resume.attr('title', title);
     };
+    if (accessCheckRunning) {
+      $resume.prop('disabled', true);
+      setResumeLabel('Checking Provider Access', 'Testing the configured extraction endpoint.');
+      $status.text('Checking provider access with a short test prompt. No chat messages are sent.').show();
+      return;
+    }
     if (startupRepair?.scope === scope && startupRepair.runId === rawCheckpoint?.run_id) {
       const status = startupRepair.status;
       const message = status === 'save_failed'
@@ -4971,8 +4980,30 @@ export function bindSettingsUI(ctrl) {
   // Token budget for chat content per catch-up chunk is computed dynamically
   // from the configured context size at the time catch-up runs - see below.
 
-  $('#sme_resume_catch_up').on('click', function () {
-    if (ctrl.extractionRunning || ctrl.compactionRunning) return;
+  $('#sme_resume_catch_up').on('click', async function () {
+    if (ctrl.extractionRunning || ctrl.compactionRunning || accessCheckRunning || modelTestRunning
+      || memorizeRunEngine.active_invocation) return;
+    const context = getContext();
+    const checkpoint = getResumableCatchUpCheckpoint(context);
+    if (checkpoint && evaluateResumePreflight(checkpoint, context).access_check) {
+      const scope = pageRunScope(context);
+      const isCurrent = () => pageRunScope() === scope && getContext().chatMetadata === context.chatMetadata
+        && !ctrl.extractionRunning && !ctrl.compactionRunning && !memorizeRunEngine.active_invocation;
+      accessCheckRunning = true;
+      refreshCatchUpRecoveryUI();
+      try {
+        const result = await withMemorizeChatOwnership(globalThis.navigator?.locks, scope,
+          () => verifyProviderAccess({ context, isCurrent, probe: probeMemoryProviderAccess }));
+        if (result === 'verified') toastr.success('Provider responded. Choose Resume Incomplete Run to retry the pending extraction.', 'Smart Memory Enhanced');
+        else toastr.warning('Access was not verified for this checkpoint. No work was restarted.', 'Smart Memory Enhanced');
+      } catch {
+        toastr.warning('Provider check or checkpoint save failed. The run remains blocked.', 'Smart Memory Enhanced');
+      } finally {
+        accessCheckRunning = false;
+        refreshCatchUpRecoveryUI();
+      }
+      return;
+    }
     if (!getResumableCatchUpCheckpoint()) {
       refreshCatchUpRecoveryUI();
       return;
@@ -5005,7 +5036,7 @@ export function bindSettingsUI(ctrl) {
   const startMemorizeRun = (mode, runId = null, automatic = false) => memorizeRunEngine.execute({
     mode, run_id: runId, automatic, scope: pageRunScope(),
   }, runMemorizeAttempt).finally(() => refreshCatchUpRecoveryUI());
-  $('#sme_catch_up').on('click', () => startMemorizeRun('initial'));
+  $('#sme_catch_up').on('click', () => !accessCheckRunning && startMemorizeRun('initial'));
   async function runMemorizeAttempt(invocation) {
     if (ctrl.extractionRunning || ctrl.compactionRunning) {
       toastr.warning('An extraction is already running.', 'Smart Memory Enhanced', { timeOut: 3000 });

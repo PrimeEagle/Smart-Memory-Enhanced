@@ -255,6 +255,7 @@ const {
   rollbackCatchUpTransaction, saveChatMetadata,
 } = await import(transactionUrl);
 const { extractAndStoreMultiOwnerMemories } = await import(longtermRuntimeUrl);
+const { verifyProviderAccess } = await import('../provider-access-recovery.js');
 const { extractSessionMemories } = await import(sessionRuntimeUrl);
 const { runCompaction } = await import(compactionRuntimeUrl);
 const { detectSceneBreakAIBatch } = await import(scenesRuntimeUrl);
@@ -266,7 +267,33 @@ delete globalThis.window;
 const boundedTransportSettings = { source: 'main', provider_request_delay_ms: 0 };
 globalThis.smeTestBoundedTransportSettings = { [MODULE_NAME]: boundedTransportSettings };
 const { generateMemorySummarize, generateMemoryExtract, retryTransientMemoryOperation,
-  pauseCurrentMemoryGeneration, getMemoryInputBudget } = await import(memoryTransportUrl);
+  pauseCurrentMemoryGeneration, getMemoryInputBudget, probeMemoryProviderAccess } = await import(memoryTransportUrl);
+
+test('access probe sends only a short test prompt and does not retry or accept a stale response', async () => {
+  const previous = boundedTransportSettings.openai_compat_key;
+  let calls = 0;
+  try {
+    globalThis.smeTestBoundedHostCall = (type, options) => {
+      if (type !== 'raw') return { chatMetadata: {} };
+      calls++;
+      assert.equal(options.prompt, 'Reply with OK only.');
+      assert.equal(options.responseLength, 16);
+      if (calls === 1) throw Object.assign(new Error('unavailable'), { status: 503 });
+      if (calls === 2) return '';
+      if (calls === 3) boundedTransportSettings.openai_compat_key = 'changed';
+      return 'OK';
+    };
+    await assert.rejects(probeMemoryProviderAccess());
+    assert.equal(calls, 1);
+    assert.equal(await probeMemoryProviderAccess(), false);
+    assert.equal(await probeMemoryProviderAccess(), false);
+    assert.equal(await probeMemoryProviderAccess(), true);
+    assert.equal(calls, 4);
+  } finally {
+    boundedTransportSettings.openai_compat_key = previous;
+    delete globalThis.smeTestBoundedHostCall;
+  }
+});
 
 test('HTTPS denial records the actual OpenAI-compatible route without retry or proxy fallback', async () => {
   const originalFetch = globalThis.fetch;
@@ -1569,7 +1596,7 @@ for (const mode of ['no-update', 'coalesced-progress', 'coalesced-dispatch-failu
   'session-refusal', 'internal-session-retry-refusal', 'owner-dispute-resume',
   'internal-session-retry-invalid-json-citations', 'journal-reconciliation',
   'journal-reconciliation-verifier-duplicate',
-  'malformed-longterm-repartition', 'split-resume', 'split-budget', 'split-completed',
+  'malformed-longterm-repartition', 'split-resume', 'split-budget', 'split-completed', 'split-access', 'split-access-limit',
   'owner-coverage-resume', 'owner-no-update-resume', 'owner-budget-resume',
   'owner-exhausted-review', 'owner-local-review',
   'owner-invalid-citation-resume', 'owner-outside-citation-resume', 'owner-graceful-checkpoint', 'owner-reboot-recovery',
@@ -1629,6 +1656,8 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
   const reconcileJournal = mode.startsWith('journal-reconciliation');
   const verifierDuplicate = mode === 'journal-reconciliation-verifier-duplicate';
   const splitResume = mode.startsWith('split-');
+  const access = mode.startsWith('split-access');
+  const partialChild = splitResume && mode !== 'split-completed' && !access;
   const malformedLongTerm = mode === 'malformed-longterm-repartition' || splitResume;
   const producesRecord = mode === 'record' || mode === 'session-refusal' || internalRetry || responseBoundary || repartition || reconcileJournal;
   const logical_run_id = mode.startsWith('coalesced-') || mode === 'record' ? mode : 'real-longterm-first-chunk';
@@ -2053,7 +2082,7 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
       });
     }
     const runLongterm = (page, action) => extractAndStoreMultiOwnerMemories(['A', 'B'], longtermMessages, null, {
-      shouldStopBeforeNextAction: () => splitResume && !page && calls === 2,
+      shouldStopBeforeNextAction: () => splitResume && !access && !page && calls === 2,
       executionContext: makeExecutionContext(page, action),
       preparePersistencePlan: (owner, records) => {
         assert.ok(producesRecord || splitResume);
@@ -2082,12 +2111,15 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
         if (malformedLongTerm) {
           const running = Object.values(saved.ledger.obligations).find((leaf) =>
             leaf.tier === 'longterm' && leaf.current_state === 'provider_running');
-          const recovering = splitResume && mode !== 'split-completed' && calls === 3;
+          const recovering = partialChild && calls === 3;
           if (splitResume) assert.deepEqual(providerConstraints.jsonSchema.properties.records.items.properties.owner.enum,
             recovering ? ['B'] : ['A', 'B']);
-          const ranges = [[0, 19], [0, 9], ...(splitResume && mode !== 'split-completed' ? [[0, 9]] : []), [10, 19]];
-          assert.deepEqual([running.source_range.start, running.source_range.end], ranges[calls - 1]);
-          if (splitResume && calls === 2 && mode !== 'split-completed') return JSON.stringify({
+          const ranges = [[0, 19], [0, 9], ...(partialChild ? [[0, 9]] : []), [10, 19]];
+          assert.deepEqual([running.source_range.start, running.source_range.end], ranges[Math.min(calls - 1, ranges.length - 1)]);
+          if (access && calls >= 3 && (calls === 3 || mode === 'split-access-limit')) {
+            throw Object.assign(new Error('denied'), { status: 403 });
+          }
+          if (partialChild && calls === 2) return JSON.stringify({
             records: [{ owner: 'A', type: 'fact', content: 'A keeps a blue bicycle.',
               source_indices: [1], importance: 2, expiration: 'permanent' }],
             no_update_owners: [],
@@ -2195,15 +2227,15 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
         transaction = beginCatchUpTransaction(context, { page_instance_id: 'page:owner-replay' });
         failOwnerWrite = false;
         outcome = await runLongterm('owner-replay', 'apply_journaled_provider_completion');
-      } else outcome = await run;
+      } else if (access) await assert.rejects(run, { sme_reason_code: 'provider_http_403' });
+      else outcome = await run;
       if (splitResume) {
-        assert.equal(outcome.kind, 'policy_paused');
-        assert.equal(calls, 2);
+        if (!access) assert.equal(outcome.kind, 'policy_paused');
+        assert.equal(calls, access ? 3 : 2);
         rollbackCatchUpTransaction(transaction);
         metadata = structuredClone(saved);
         context = { ...context, chatMetadata: { [META_KEY]: metadata } };
         globalThis.smeTestExtractionContext = context;
-        transaction = beginCatchUpTransaction(context, { page_instance_id: 'page:split-reload' });
         const root = Object.values(metadata.ledger.obligations).find(item => item.tier === 'longterm' && !item.parent_obligation_id);
         const children = root.expected_child_obligation_ids.map(id => metadata.ledger.obligations[id]);
         const first = children[0];
@@ -2212,6 +2244,72 @@ test(mode === 'record' ? 'both adapters replay local write failures and Session 
           next_source_offset: 0,
           run_manifest: { ...ensureCatchUpRunManifest({ run_id: logical_run_id }, { message_count: 20 }),
             obligation_ledger: metadata.ledger } };
+        if (access) {
+          metadata.catch_up_checkpoint = checkpoint;
+          const verify = (probe, isCurrent = () => true) => verifyProviderAccess({ context, probe, isCurrent });
+          const read = () => evaluateCatchUpResumePreflight(metadata.catch_up_checkpoint, metadata);
+          assert.equal(read().eligibility.eligible, false);
+          assert.equal(read().access_check.leaf_id, children[1].obligation_id);
+          const presentation = () => {
+            const recovery = projectCatchUpRecoveryDiagnostics({ metadata });
+            return selectRecoveryPresentation({ checkpoint: metadata.catch_up_checkpoint,
+              recovery, resumeEligibility: recovery.resume_preflight });
+          };
+          assert.equal(presentation().label, 'Check Provider Access');
+          assert.equal(presentation().auto_resume_eligible, false);
+          const original = context.chat[10].mes;
+          context.chat[10].mes = 'changed while blocked';
+          assert.equal(await verify(() => assert.fail('changed source')), 'unavailable');
+          context.chat[10].mes = original;
+          assert.equal(await verify(async () => false), 'denied');
+          let current = true;
+          assert.equal(await verify(async () => { current = false; return true; }, () => current), 'stale');
+          assert.equal(read().eligibility.eligible, false);
+          const hostSave = globalThis.fetch;
+          globalThis.fetch = async () => ({ ok: false, status: 500, headers: new Headers() });
+          try {
+            await assert.rejects(verify(async () => true), { code: 'SME_CHAT_SAVE_HTTP_ERROR' });
+          } finally {
+            globalThis.fetch = hostSave;
+          }
+          metadata = context.chatMetadata[META_KEY];
+          assert.equal(read().eligibility.eligible, false);
+          assert.equal(getActiveCatchUpTransactionSnapshot(), null);
+          for (let attempt = 1; attempt <= 2; attempt++) {
+            assert.equal(read().access_check.transmissions, attempt);
+            assert.equal(await verify(async () => true), 'verified');
+            metadata = structuredClone(saved);
+            context.chatMetadata[META_KEY] = metadata;
+            metadata.ledger = metadata.catch_up_checkpoint.run_manifest.obligation_ledger;
+            assert.equal(read().eligibility.eligible, true);
+            assert.equal(presentation().label, 'Resume Incomplete Run');
+            assert.equal(presentation().auto_resume_eligible, false);
+            assert.equal(calls, attempt + 2);
+            const work = selectMemorizeSourceTierWork(metadata.ledger, { start: 0, end: 19 }, ['longterm', 'session']);
+            assert.equal(work.session.dispatch, false);
+            assert.equal(work.longterm.obligation.next_eligible_action, 'aggregate_completed_children');
+            transaction = beginCatchUpTransaction(context, { page_instance_id: 'page:access-reload' });
+            const resumed = runLongterm('access-reload', work.longterm.obligation.next_eligible_action);
+            if (mode === 'split-access') {
+              assert.equal((await resumed).kind, 'complete');
+              assert.equal(calls, 4);
+              assert.equal(metadata.ledger.obligations[root.obligation_id].checkpoint_eligible, true);
+              assert.equal(metadata.ledger.obligations[children[1].obligation_id].budget_state.transmitted_attempt_ids.length, 2);
+              return;
+            }
+            await assert.rejects(resumed, { sme_reason_code: 'provider_http_403' });
+            rollbackCatchUpTransaction(transaction);
+            metadata = structuredClone(saved);
+            context.chatMetadata[META_KEY] = metadata;
+            metadata.catch_up_checkpoint.run_manifest.obligation_ledger = metadata.ledger;
+            metadata.catch_up_checkpoint.status = 'blocked_reconciliation_required';
+          }
+          assert.equal(read().access_check, null);
+          assert.equal(await verify(() => assert.fail('budget exhausted')), 'unavailable');
+          assert.equal(calls, 5);
+          return;
+        }
+        transaction = beginCatchUpTransaction(context, { page_instance_id: 'page:split-reload' });
         const before = { ...snapshotMemorizeResumeProgress({ checkpoint, ledger: metadata.ledger }),
           action_handler_revision: 1 };
         checkpoint.resume_progress = deriveMemorizeResumeProgress(before, before, { exact_blocker: 'kernel_action_mismatch' });

@@ -118,7 +118,7 @@ function providerSettings() {
 let lastProviderCompletion = -Infinity;
 let providerCompletionCount = 0;
 
-function queueMemoryRequest(task, run) {
+function queueMemoryRequest(task, run, { retry = true } = {}) {
   const scope = currentTimingScope();
   const sourceRange = scope?.sourceRange;
   const finishWait = startTiming('provider_queue_wait', scope, task);
@@ -155,7 +155,7 @@ function queueMemoryRequest(task, run) {
         lastProviderCompletion = performance.now();
         providerCompletionCount++;
       }
-    }, { interruptible: true, scope, task, sourceRange });
+    }, { interruptible: true, scope, task, sourceRange, retry });
   }).finally(finishWait);
 }
 
@@ -225,7 +225,7 @@ function retryAfterMs(value) {
   return Number.isNaN(timestamp) ? 0 : Math.max(0, timestamp - Date.now());
 }
 
-export async function retryTransientMemoryOperation(run, { interruptible = false, scope, task = null, sourceRange } = {}) {
+export async function retryTransientMemoryOperation(run, { interruptible = false, scope, task = null, sourceRange, retry = true } = {}) {
   const { maxRetries } = providerSettings();
   const cancellationEpoch = memoryCancellationEpoch;
   for (let attempt = 0; ; attempt++) {
@@ -236,7 +236,7 @@ export async function retryTransientMemoryOperation(run, { interruptible = false
       return result;
     } catch (err) {
       if (cancellationEpoch !== memoryCancellationEpoch) return '';
-      if (!isTransientProviderError(err) || attempt >= maxRetries) throw err;
+      if (!retry || !isTransientProviderError(err) || attempt >= maxRetries) throw err;
       const backoff = Math.max(retryAfterMs(err.retryAfter), 10000 * 2 ** attempt);
       retryListeners.forEach((listener) => listener({ attempt: attempt + 1, delayMs: backoff, error: err }));
       if (task) {
@@ -1133,6 +1133,7 @@ async function generateOpenAICompat(
 export async function generateMemoryExtract(prompt, {
   responseLength = 600, task = null, systemPrompt = null,
   providerConstraints = null, onRequestDiagnostic: reportDiagnostic = null,
+  retry = true,
 } = {}) {
   const onRequestDiagnostic = currentMemoryRequestCallback(reportDiagnostic);
   try {
@@ -1194,6 +1195,7 @@ export async function generateMemoryExtract(prompt, {
       return charLimit !== null && stripped.length > charLimit
         ? stripped.slice(0, charLimit) : stripped;
       },
+      { retry },
     );
   } catch (error) {
     if (error?.code === MEMORY_REQUEST_PAUSED) throw error;
@@ -1220,6 +1222,16 @@ export async function generateMemoryExtract(prompt, {
     }
     throw error;
   }
+}
+
+export async function probeMemoryProviderAccess() {
+  const provider = memoryProviderIdentity().signature;
+  const key = extension_settings[MODULE_NAME]?.openai_compat_key;
+  const response = await generateMemoryExtract('Reply with OK only.', {
+    task: 'provider-access-check', responseLength: 16, retry: false,
+  });
+  return Boolean(response?.trim()) && memoryProviderIdentity().signature === provider
+    && extension_settings[MODULE_NAME]?.openai_compat_key === key;
 }
 
 /**

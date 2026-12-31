@@ -65,6 +65,12 @@ export function selectRecoveryPresentation(input = {}) {
   } = input;
   const authority = recovery?.authoritative_recovery ?? null;
   const running = runtimeRunning || authority?.state === 'actively_running';
+  if (!running && recovery?.access_check) return Object.freeze({
+    visible: true, disabled: false, label: 'Check Provider Access',
+    title: 'Test access with a short prompt. No chat messages are sent. Resume remains manual.',
+    status_text: `Blocked — HTTP ${recovery.access_check.reason.slice(-3)}. Check the provider URL, credentials and portal rules, then check access. This preserves completed work and request limits.`,
+    auto_resume_eligible: false,
+  });
   const refusal = [authority?.resume_blockers?.[0]?.reason_code, recovery?.blocked_reason_code,
     rawSummary?.reason_code].find(providerRequiresIntervention);
   if (!running && refusal && (!checkpoint || authority?.state === 'resume_blocked' || recovery?.blocked)) {
@@ -145,6 +151,7 @@ export function selectRecoveryPresentation(input = {}) {
   const operatorActionRequired = resumeEligibility.eligible !== true;
   const stopReason = checkpoint.run_manifest?.terminal_reason_code;
   const intentionallyStopped = stopReason === 'manual_cancel' || isOperatorMemorizeStop(stopReason);
+  const accessVerified = authority?.pending_obligation?.exact_reason_code === 'provider_access_verified';
   const reconstructing = resumeEligibility.decision === 'reconstruct_successor_from_committed_boundary';
   const providerText = authority?.next_executable_action === 'repartition_session_window'
     ? ' Resume first partitions the exhausted Session window locally, down to individual messages if needed. Only new children can send requests.'
@@ -177,7 +184,7 @@ export function selectRecoveryPresentation(input = {}) {
         : `${intentionallyStopped ? 'Memorize Chat paused; waiting for manual Resume' : 'Incomplete Memorize Chat run available'}: ${progressText}${attemptText} (${rangeText}). Later safe work remains preserved. ${resumeScope}${authorityText}${finalizationText}${providerText}`;
   return Object.freeze({ visible: true, disabled, label, title, status_text,
     auto_resume_eligible: !disabled
-      && !intentionallyStopped
+      && !intentionallyStopped && !accessVerified
       && (isActiveMemorizeCheckpoint(checkpoint.status) || checkpoint.status === 'awaiting_manual_resume') });
 }
 

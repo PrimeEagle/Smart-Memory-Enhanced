@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.128] - 2026-12-31
+
+- Added **Check Provider Access** for Memorize Chat runs blocked by HTTP 401 or 403. A short test prompt checks the configured provider without sending chat messages. A successful check and checkpoint save enable manual Resume.
+- Resume retries only the denied extraction, preserving completed work and request counts. Failed checks, changed source messages, failed saves and exhausted request limits cannot reopen the run.
+- Added integration tests for provider checks, checkpoint reloads, repeated denials and recovery of a blocked Long-Term child.
+
 ## [0.9.127] - 2026-12-29
 
 - Fixed Memorize Chat Resume for split Long-Term requests. The parent now aggregates its saved children instead of sending the original request again. Resume skips completed children and Session work, requests only missing owners, and preserves each child's request limit.

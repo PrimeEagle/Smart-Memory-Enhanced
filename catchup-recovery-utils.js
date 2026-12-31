@@ -5,6 +5,7 @@ import { createUnresolvedObligationSummary } from './memorize-domain-dtos.js';
 import { deriveMemorizeRecoveryAuthority, selectMemorizeResumePreflight } from './memorize-recovery-authority.js';
 import { isActiveMemorizeCheckpoint } from './memorize-controller-heartbeat.js';
 import { hasLongtermChildRoute } from './longterm-recovery-tree.js';
+import { isProviderAccessDenial, selectProviderAccessCheck } from './memorize-execution-kernel.js';
 
 export const CATCH_UP_RUN_MANIFEST_SCHEMA_VERSION = 3;
 
@@ -16,7 +17,8 @@ export function normalizeCatchUpCheckpoint(checkpoint) {
     const ledger = checkpoint.run_manifest?.obligation_ledger;
     const pending = projectMemorizeObligationLedger(ledger).next_eligible_obligation;
     if (checkpoint.status !== 'blocked_reconciliation_required'
-      || (!selectLocalRecoveryAction(ledger, pending) && !hasLongtermChildRoute(ledger, pending))) return null;
+      || (!selectLocalRecoveryAction(ledger, pending) && !hasLongtermChildRoute(ledger, pending)
+        && !isProviderAccessDenial(pending))) return null;
   }
   const total = Number(checkpoint.run_manifest?.source_window?.message_count);
   const offset = Number(checkpoint.next_source_offset);
@@ -569,7 +571,9 @@ export function evaluateCatchUpResumePreflight(checkpoint, metadata = {}, evalua
       reason: authority.resume_blockers[0]?.reason_code ?? 'missing_or_invalid_checkpoint',
       next_eligible_action: null }
     : selectMemorizeResumePreflight(authority, { finalization: checkpoint?.finalization, evaluateShortTerm });
-  return { authority, eligibility };
+  const access_check = liveTransaction ? null : selectProviderAccessCheck(checkpoint, authority,
+    metadata.live_memory_health?.provider_attempt_audit);
+  return { authority, eligibility, access_check };
 }
 
 /** Build the same live recovery overlay for full and compact diagnostics. */
@@ -578,7 +582,7 @@ export function projectCatchUpRecoveryDiagnostics({
 } = {}) {
   const checkpoint = metadata.catch_up_checkpoint;
   const recovery = reconcileCatchUpRecoverySummary(summarizeCatchUpCheckpoint(checkpoint), providerSummary);
-  const { authority, eligibility } = evaluateCatchUpResumePreflight(checkpoint, metadata, evaluateShortTerm, transactionState);
+  const { authority, eligibility, access_check } = evaluateCatchUpResumePreflight(checkpoint, metadata, evaluateShortTerm, transactionState);
   const unlocked = transactionState == null;
   const resumable = unlocked && eligibility.eligible;
   const blocked = recovery.available && !eligibility.eligible
@@ -601,6 +605,7 @@ export function projectCatchUpRecoveryDiagnostics({
       && authority.provider_call_permitted,
     resume_preflight: { eligible: eligibility.eligible, decision: eligibility.decision, reason: eligibility.reason },
     authoritative_recovery: authority,
+    access_check,
     transaction_state: transactionState,
     transaction_resume_block_reason: unlocked ? null : 'active_transaction_must_settle',
     shortterm_compaction_checkpoint: metadata.shortterm_compaction_checkpoint
