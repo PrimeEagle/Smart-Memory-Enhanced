@@ -50,7 +50,7 @@ export function describeProviderTransportFailure(error) {
     : normalized_exception_class === 'AbortError' ? 'provider_request_aborted'
       : normalized_exception_class === 'TimeoutError' ? 'provider_request_timeout' : 'provider_transport_failure';
   const route = error?.sme_request_diagnostics?.endpoint_category;
-  const endpoint = ['direct-stream', 'direct-nonstream', 'sillytavern-proxy',
+  const endpoint = ['direct-stream', 'direct-nonstream', 'sillytavern-proxy', 'sillytavern-proxy-stream',
     'sillytavern-proxy-fallback', 'connection-manager-chat-completion'].includes(route)
     ? { endpoint_category: route } : {};
   return { code, http_status, ...endpoint, normalized_exception_class, failure_stage: 'provider_request',

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.129] - 2026-12-31
+
+- Added opt-in server routing for OpenAI-compatible Memory LLM requests. SillyTavern connects to the provider, including loopback addresses, and streams progress for the Memorize Chat ETA.
+- Added same-origin embedding routes for LM Studio and Ollama. The optional authenticated Nginx includes and setup instructions are in `deployment/nginx`. No SillyTavern source changes are required.
+- Added integration tests for streamed and non-streamed replies, empty streams, server-side embedding batches, and cache reuse.
+
 ## [0.9.128] - 2026-12-31
 
 - Added **Check Provider Access** for Memorize Chat runs blocked by HTTP 401 or 403. A short test prompt checks the configured provider without sending chat messages. A successful check and checkpoint save enable manual Resume.

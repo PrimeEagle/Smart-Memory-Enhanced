@@ -399,7 +399,8 @@ function memoryProviderIdentity() {
       ? settings.connection_profile_context_sizes?.[getConnectionProfileId()] ?? null
       : settings.context_length ?? null,
     transport: source === memory_sources.connection_profile ? 'connection-manager-chat-completion'
-      : source === memory_sources.openai_compatible ? (settings.openai_compat_direct_streaming ? 'direct-or-proxy-stream' : 'server-proxy')
+      : source === memory_sources.openai_compatible ? (settings.openai_compat_server_proxy ? 'server-proxy-stream'
+        : settings.openai_compat_direct_streaming ? 'direct-or-proxy-stream' : 'server-proxy')
         : source,
   };
   return { ...identity, signature: safePromptFingerprint(JSON.stringify(identity)) };
@@ -921,14 +922,16 @@ async function generateOpenAICompat(
     // its browser-visible SSE stream to drive the live ETA. Direct failure
     // falls back to the proxy below, so this option never makes extraction
     // unavailable merely because CORS is not configured.
-    const useTrustedDirectEndpoint = isLocalUrl(baseUrl) || settings?.openai_compat_direct_streaming === true;
-    const stream = requestProgressListeners.size > 0 && useTrustedDirectEndpoint;
+    const serverMode = settings?.openai_compat_server_proxy === true;
+    const useTrustedDirectEndpoint = !serverMode
+      && (isLocalUrl(baseUrl) || settings?.openai_compat_direct_streaming === true);
+    const stream = requestProgressListeners.size > 0 && (serverMode || useTrustedDirectEndpoint);
     const requestLinkId = `openai-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-    const fetchProxy = () => {
+    const fetchProxy = (streaming = false) => {
       const proxyBody = {
         chat_completion_source: 'custom', custom_url: `${baseUrl}/v1`, messages,
         model: model || undefined, max_tokens: responseLength > 0 ? responseLength : undefined,
-        stream: false,
+        stream: streaming,
         ...(providerConstraints?.responseFormat ? { response_format: providerConstraints.responseFormat } : {}),
         ...(providerConstraints?.stop?.length ? { stop: providerConstraints.stop } : {}),
       };
@@ -966,8 +969,12 @@ async function generateOpenAICompat(
         }
       }
       if (!response) {
-        responseStreams = false;
-        response = await fetchProxy();
+        responseStreams = serverMode && stream;
+        response = await fetchProxy(responseStreams);
+        if (responseStreams && response.headers.get('content-type')?.includes('application/json')) {
+          responseStreams = false;
+        }
+        endpointCategory = responseStreams ? 'sillytavern-proxy-stream' : 'sillytavern-proxy';
       }
 
       if (response.ok) {
@@ -980,7 +987,7 @@ async function generateOpenAICompat(
             catch (error) {
               onRequestDiagnostic?.({
                 provider: 'openai_compatible', model_name: model || null,
-                endpoint_category: useTrustedDirectEndpoint ? 'direct-nonstream' : 'sillytavern-proxy',
+                endpoint_category: endpointCategory,
                 http_status: response.status, transport_completed: true,
                 response_envelope_present: true, response_top_level_type: 'invalid_json_text',
                 provider_error_envelope_present: false, normalized_provider_error_code: null,
@@ -995,7 +1002,7 @@ async function generateOpenAICompat(
           const envelope = classifyOpenAiResponseEnvelope({ bodyPresent: Boolean(responseBody?.length), data });
           onRequestDiagnostic?.({
             provider: 'openai_compatible', model_name: model || null,
-            endpoint_category: responseStreams ? 'direct-stream' : useTrustedDirectEndpoint ? 'direct-nonstream' : 'sillytavern-proxy',
+            endpoint_category: endpointCategory,
             http_status: response.status, transport_completed: true, ...envelope,
             finish_reason: null, streaming_observed: responseStreams, streaming_chunk_count: 0,
             content_delta_observed: false,
@@ -1009,7 +1016,7 @@ async function generateOpenAICompat(
         if (streamResult?.providerError) {
           onRequestDiagnostic?.({
             provider: 'openai_compatible', model_name: model || null, request_link_id: requestLinkId,
-            endpoint_category: 'direct-stream', http_status: response.status, transport_completed: true,
+            endpoint_category: endpointCategory, http_status: response.status, transport_completed: true,
             response_envelope_present: true, provider_error_envelope_present: true,
             normalized_provider_error_code: streamResult.providerError.code == null ? null : String(streamResult.providerError.code),
             content_length: streamResult.output.length, streaming_observed: true,
@@ -1023,10 +1030,10 @@ async function generateOpenAICompat(
           throw streamError;
         }
         const fallback = await runAuthorizedEmptyStreamFallback({
-          directStream: responseStreams, httpStatus: response.status, output: streamResult?.output,
+          directStream: responseStreams && useTrustedDirectEndpoint, httpStatus: response.status, output: streamResult?.output,
           contentDeltaCount: streamResult?.contentDeltaCount,
           permitted: settings?.openai_compat_empty_stream_proxy_fallback !== false,
-        }, fetchProxy);
+        }, () => fetchProxy(false));
         if (fallback.used) {
           onRequestDiagnostic?.({
             provider: 'openai_compatible', model_name: model || null, request_link_id: requestLinkId,
@@ -1083,7 +1090,7 @@ async function generateOpenAICompat(
         } : { bodyPresent: Boolean(responseBody?.length), data });
         onRequestDiagnostic?.({
           provider: 'openai_compatible', model_name: model || null,
-          endpoint_category: responseStreams ? 'direct-stream' : useTrustedDirectEndpoint ? 'direct-nonstream' : 'sillytavern-proxy',
+          endpoint_category: endpointCategory,
           http_status: response.status, transport_completed: true, ...envelope,
           finish_reason: responseStreams ? streamResult.finishReason : data?.choices?.[0]?.finish_reason ?? null,
           reported_input_tokens: Number((responseStreams ? streamResult.usage : data?.usage)?.prompt_tokens) || null,
@@ -1092,7 +1099,7 @@ async function generateOpenAICompat(
           timeout: false, cancelled: false, aborted: false, connection_reset: false,
           parser_state: 'parsed',
           request_link_id: requestLinkId,
-          fallback_permitted: responseStreams ? settings?.openai_compat_empty_stream_proxy_fallback !== false : null,
+          fallback_permitted: responseStreams ? useTrustedDirectEndpoint && settings?.openai_compat_empty_stream_proxy_fallback !== false : null,
           fallback_unavailable_reason: responseStreams && !output && settings?.openai_compat_empty_stream_proxy_fallback === false
             ? 'disabled_by_user_configuration' : null,
           stream_event_audit: responseStreams ? streamResult.eventAudit : null,

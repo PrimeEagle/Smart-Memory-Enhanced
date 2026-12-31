@@ -100,7 +100,12 @@ export async function getEmbeddingBatch(texts) {
 
   if (uncached.length === 0) return result;
 
-  const baseUrl = (settings.embedding_url || 'http://localhost:11434')
+  // The portal owns the upstream. Never forward browser credentials or a
+  // client-supplied destination to this fixed server route.
+  const serverMode = settings.embedding_server_proxy === true;
+  const headers = { 'Content-Type': 'application/json' };
+  if (serverMode) headers['X-SME-Embedding'] = '1';
+  const baseUrl = (serverMode ? '/sme-embeddings' : settings.embedding_url || 'http://localhost:11434')
     .replace(/\/$/, '')
     .replace(/\/v1$/, '');
   const model = settings.embedding_model || 'nomic-embed-text';
@@ -112,8 +117,7 @@ export async function getEmbeddingBatch(texts) {
     if (source === 'openai_compatible') {
       // OpenAI-compatible endpoint: /v1/embeddings
       // Response shape: { data: [{ embedding: [...] }, ...] }
-      const headers = { 'Content-Type': 'application/json' };
-      const apiKey = settings.embedding_api_key || '';
+      const apiKey = serverMode ? '' : settings.embedding_api_key || '';
       if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
       const response = await fetchWithRetry(`${baseUrl}/v1/embeddings`, {
         method: 'POST',
@@ -123,13 +127,17 @@ export async function getEmbeddingBatch(texts) {
       if (!response.ok) return result;
       const data = await response.json();
       if (!Array.isArray(data?.data)) return result;
+      if (data.data.some(entry => entry?.index != null)) {
+        data.data.sort((a, b) => a.index - b.index);
+        if (data.data.some((entry, index) => entry?.index !== index)) return result;
+      }
       vectors = data.data.map((entry) => entry?.embedding ?? null);
     } else {
       // Ollama endpoint: /api/embed
       // Response shape: { embeddings: [[...], ...] }
       const response = await fetchWithRetry(`${baseUrl}/api/embed`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           input: uncached,
           model,
@@ -143,6 +151,7 @@ export async function getEmbeddingBatch(texts) {
       vectors = data.embeddings;
     }
 
+    if (vectors.length !== uncached.length) return result;
     for (let i = 0; i < uncached.length; i++) {
       const vector = vectors[i];
       if (Array.isArray(vector) && vector.length > 0) {

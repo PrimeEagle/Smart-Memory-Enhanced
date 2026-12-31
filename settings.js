@@ -309,8 +309,8 @@ import {
 } from './shortterm-recovery-utils.js';
 
 const SME_BUILD_IDENTITY = Object.freeze({
-  extension_version: '0.9.128',
-  build_fingerprint: 'sme-v0.9.128-provider-access-recovery-r1',
+  extension_version: '0.9.129',
+  build_fingerprint: 'sme-v0.9.129-server-connections-r1',
   recovery_schema_version: SHORTTERM_RECOVERY_SCHEMA_VERSION,
   loaded_module_schema_versions: Object.freeze({
     shortterm_recovery: SHORTTERM_RECOVERY_SCHEMA_VERSION,
@@ -1071,6 +1071,7 @@ import { checkContinuityDetailed, generateRepair, injectRepair, clearRepair } fr
 import {
   getHardwareProfile,
   getEmbeddingBatch,
+  clearEmbeddingCache,
   clearEmbeddingFailed,
   saveEmbeddingApiKey,
   hasEmbeddingApiKey,
@@ -1400,6 +1401,7 @@ export const defaultSettings = {
   // Explicit opt-in for trusted DNS/LAN endpoints. Direct browser requests
   // enable streaming progress but require the provider to permit CORS.
   openai_compat_direct_streaming: false,
+  openai_compat_server_proxy: false,
   // Same configured provider and request, routed once through ST if an HTTP
   // 200 direct stream contains no usable content events.
   openai_compat_empty_stream_proxy_fallback: true,
@@ -1527,6 +1529,7 @@ export const defaultSettings = {
   embedding_enabled: true,
   embedding_source: 'ollama',
   embedding_url: '',
+  embedding_server_proxy: false,
   embedding_model: 'nomic-embed-text',
   embedding_keep: false,
 
@@ -3418,7 +3421,8 @@ export function bindSettingsUI(ctrl) {
     const $manual = $('#sme_embedding_model_manual');
     const $btn = $('#sme_embedding_refresh');
     const prevModel = extension_settings[MODULE_NAME].embedding_model;
-    const embeddingUrl = extension_settings[MODULE_NAME].embedding_url || 'http://localhost:11434';
+    const embeddingUrl = extension_settings[MODULE_NAME].embedding_server_proxy
+      ? '/sme-embeddings' : extension_settings[MODULE_NAME].embedding_url || 'http://localhost:11434';
     $btn.prop('disabled', true);
     try {
       const models = await fetchOllamaModels(embeddingUrl);
@@ -3541,6 +3545,17 @@ export function bindSettingsUI(ctrl) {
       saveSettingsDebounced();
     });
 
+  const updateOpenAiRouting = () => {
+    $('#sme_openai_compat_direct_streaming, #sme_openai_compat_empty_stream_proxy_fallback')
+      .prop('disabled', s.openai_compat_server_proxy === true);
+  };
+  $('#sme_openai_compat_server_proxy').prop('checked', s.openai_compat_server_proxy)
+    .on('change', function () {
+      s.openai_compat_server_proxy = $(this).prop('checked');
+      updateOpenAiRouting();
+      saveSettingsDebounced();
+    });
+  updateOpenAiRouting();
   $('#sme_openai_compat_direct_streaming')
     .prop('checked', s.openai_compat_direct_streaming ?? false)
     .on('change', function () {
@@ -10686,7 +10701,9 @@ export function bindSettingsUI(ctrl) {
     const isOllama = src === 'ollama';
     $('#sme_embedding_model_ollama_row').toggle(isOllama);
     $('#sme_embedding_model_openai_row').toggle(!isOllama);
-    $('#sme_embedding_api_key_row').toggle(!isOllama);
+    $('#sme_embedding_api_key_row').toggle(!isOllama && !s.embedding_server_proxy);
+    $('#sme_embedding_url').prop('disabled', s.embedding_server_proxy)
+      .val(s.embedding_server_proxy ? '/sme-embeddings' : s.embedding_url ?? '');
     $('#sme_embedding_keep_row').toggle(isOllama);
     $('#sme_embedding_install_hint_ollama').toggle(isOllama);
     $('#sme_embedding_install_hint_openai').toggle(!isOllama);
@@ -10726,6 +10743,17 @@ export function bindSettingsUI(ctrl) {
       }
     });
 
+  $('#sme_embedding_server_proxy').prop('checked', s.embedding_server_proxy)
+    .on('change', function () {
+      s.embedding_server_proxy = $(this).prop('checked');
+      clearEmbeddingCache();
+      clearEmbeddingFailed();
+      $('#sme_embedding_test_result').text('');
+      applyEmbeddingSourceUI();
+      updateEmbeddingNotice();
+      saveSettingsDebounced();
+      if (s.embedding_source === 'ollama') refreshEmbeddingModels();
+    });
   $('#sme_embedding_url')
     .val(s.embedding_url ?? '')
     .on('change', function () {
@@ -10798,6 +10826,7 @@ export function bindSettingsUI(ctrl) {
     $btn.prop('disabled', true);
     $result.text('Testing...');
     try {
+      clearEmbeddingCache();
       const map = await getEmbeddingBatch(['smart memory test']);
       if (map.size > 0) {
         $result.html('<span style="color: var(--green, #5a8)">Connected</span>');

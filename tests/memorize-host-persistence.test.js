@@ -50,6 +50,7 @@ const longtermRuntimeUrl = new URL('../multi-owner-longterm-runtime.js', import.
 const sessionRuntimeUrl = new URL('../session.js', import.meta.url).href;
 const compactionRuntimeUrl = new URL('../compaction.js', import.meta.url).href;
 const memoryTransportUrl = new URL('../generate.js', import.meta.url).href;
+const embeddingTransportUrl = new URL('../embeddings.js', import.meta.url).href;
 const scenesRuntimeUrl = new URL('../scenes.js', import.meta.url).href;
 const registryRuntimeUrl = new URL('../graph-migration.js', import.meta.url).href;
 const loggingUrl = new URL('../logging.js', import.meta.url).href;
@@ -137,11 +138,11 @@ test('finalization publishes the settled Resume decision over the provisional ex
 });
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
-    if (context.parentURL === memoryTransportUrl) {
+    if (context.parentURL === memoryTransportUrl || context.parentURL === embeddingTransportUrl) {
       if (specifier === '../../../../script.js') return stub(
         `export const generateRaw = options => globalThis.smeTestBoundedHostCall('raw', options);
          export const generateQuietPrompt = options => globalThis.smeTestBoundedHostCall('quiet', options);
-         export const getMaxContextSize = () => 64000, getRequestHeaders = () => ({}), saveSettingsDebounced = () => {};`);
+         export const getMaxContextSize = () => 64000, getRequestHeaders = () => ({'X-CSRF-Token':'test-token'}), saveSettingsDebounced = () => {};`);
       if (specifier === '../../../extensions.js') return stub(
         `export const extension_settings = globalThis.smeTestBoundedTransportSettings ?? {};
          export const getContext = () => globalThis.smeTestBoundedHostCall('context');`);
@@ -267,7 +268,84 @@ delete globalThis.window;
 const boundedTransportSettings = { source: 'main', provider_request_delay_ms: 0 };
 globalThis.smeTestBoundedTransportSettings = { [MODULE_NAME]: boundedTransportSettings };
 const { generateMemorySummarize, generateMemoryExtract, retryTransientMemoryOperation,
-  pauseCurrentMemoryGeneration, getMemoryInputBudget, probeMemoryProviderAccess } = await import(memoryTransportUrl);
+  pauseCurrentMemoryGeneration, getMemoryInputBudget, probeMemoryProviderAccess,
+  onMemoryRequestProgress } = await import(memoryTransportUrl);
+const { getEmbeddingBatch, clearEmbeddingCache } = await import(embeddingTransportUrl);
+
+test('server connections keep localhost off the browser and stream live progress via SillyTavern', async () => {
+  const originalFetch = globalThis.fetch;
+  const original = { ...boundedTransportSettings };
+  const progress = [];
+  const unsubscribe = onMemoryRequestProgress(event => progress.push(event));
+  const requests = [];
+  try {
+    Object.assign(boundedTransportSettings, { source: 'openai_compatible',
+      openai_compat_url: 'http://127.0.0.1:1234/v1', openai_compat_model: 'test',
+      openai_compat_direct_streaming: true, openai_compat_server_proxy: true });
+    globalThis.fetch = async (url, options) => {
+      requests.push(url);
+      assert.equal(url, '/api/backends/chat-completions/generate');
+      assert.equal(options.headers['X-CSRF-Token'], 'test-token');
+      const body = JSON.parse(options.body);
+      assert.equal(body.custom_url, 'http://127.0.0.1:1234/v1');
+      assert.equal(body.stream, true);
+      if (requests.length === 2) return Response.json({ choices: [{ message: { content: 'ordinary reply' } }] });
+      if (requests.length === 3) return new Response('data: [DONE]\n\n');
+      const parts = ['data: {"choices":[{"delta":{"content":"Hello ', 'there"}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"world"}}]}\n\ndata: [DONE]\n\n'];
+      return new Response(new ReadableStream({ pull(controller) {
+        if (parts.length) controller.enqueue(new TextEncoder().encode(parts.shift()));
+        else controller.close();
+      } }));
+    };
+    const diagnostics = [];
+    assert.equal(await generateMemoryExtract('test', { onRequestDiagnostic: d => diagnostics.push(d) }), 'Hello thereworld');
+    assert.equal(diagnostics.at(-1).endpoint_category, 'sillytavern-proxy-stream');
+    assert.ok(progress.some(e => e.event === 'progress' && e.streaming && e.generated_output_tokens > 0));
+    assert.equal(progress.at(-1).event, 'completed');
+    assert.equal(await generateMemoryExtract('test'), 'ordinary reply');
+    assert.equal(await generateMemoryExtract('test'), '');
+    assert.equal(requests.length, 3, 'empty server streams must not cause another transmission');
+  } finally {
+    unsubscribe();
+    globalThis.fetch = originalFetch;
+    for (const key of Object.keys(boundedTransportSettings)) delete boundedTransportSettings[key];
+    Object.assign(boundedTransportSettings, original);
+  }
+});
+
+test('server embeddings use fixed same-origin endpoints, not browser URLs or keys', async () => {
+  const originalFetch = globalThis.fetch;
+  const original = { ...boundedTransportSettings };
+  try {
+    Object.assign(boundedTransportSettings, { embedding_enabled: true, embedding_server_proxy: true,
+      embedding_url: 'http://127.0.0.1:1234', embedding_api_key: 'private', embedding_model: 'test' });
+    for (const source of ['openai_compatible', 'ollama']) {
+      boundedTransportSettings.embedding_source = source;
+      clearEmbeddingCache();
+      const openai = source === 'openai_compatible';
+      let calls = 0;
+      globalThis.fetch = async (url, options) => {
+        calls++;
+        assert.equal(url, openai ? '/sme-embeddings/v1/embeddings' : '/sme-embeddings/api/embed');
+        assert.equal(options.headers['X-SME-Embedding'], '1');
+        assert.equal(options.headers.Authorization, undefined);
+        assert.deepEqual(JSON.parse(options.body).input, ['first', 'second']);
+        return Response.json(openai ? { data: [{ index: 1, embedding: [2] }, { index: 0, embedding: [1] }] }
+          : { embeddings: [[1], [2]] });
+      };
+      const vectors = await getEmbeddingBatch(['first', 'second']);
+      assert.deepEqual([...vectors.values()], [[1], [2]]);
+      assert.deepEqual(await getEmbeddingBatch(['first', 'second']), vectors);
+      assert.equal(calls, 1);
+    }
+  } finally {
+    clearEmbeddingCache();
+    globalThis.fetch = originalFetch;
+    for (const key of Object.keys(boundedTransportSettings)) delete boundedTransportSettings[key];
+    Object.assign(boundedTransportSettings, original);
+  }
+});
 
 test('access probe sends only a short test prompt and does not retry or accept a stale response', async () => {
   const previous = boundedTransportSettings.openai_compat_key;
